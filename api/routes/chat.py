@@ -26,6 +26,7 @@ def capabilities(table: bool = False) -> Dict[str, Any]:
 
 class ToolsRequest(BaseModel):
     enabled: bool
+    compact: bool | None = None
 
 
 @router.get("/tools")
@@ -35,6 +36,7 @@ def tools_state() -> Dict[str, Any]:
 
     return {
         "enabled": tools.is_enabled(),
+        "compact": tools.compact_enabled(),
         "available": sorted(tools.catalog(include_writes=True)),
     }
 
@@ -44,8 +46,11 @@ def tools_toggle(req: ToolsRequest) -> Dict[str, Any]:
     from dizel_core import tools
 
     tools.set_enabled(req.enabled)
+    if req.compact is not None:
+        tools.set_compact(req.compact)
     return {
         "enabled": tools.is_enabled(),
+        "compact": tools.compact_enabled(),
         "available": sorted(tools.catalog(include_writes=True)),
     }
 
@@ -88,6 +93,10 @@ class TrustRevokeRequest(BaseModel):
     session_id: str
 
 
+class TrustGrantRequest(BaseModel):
+    session_id: str
+
+
 @router.get("/tools/trust")
 def tools_trust(session_id: Optional[str] = None) -> Dict[str, Any]:
     """Standing write trust: the persistent flag plus this session's grant."""
@@ -100,6 +109,14 @@ def tools_trust_update(req: TrustUpdateRequest) -> Dict[str, Any]:
 
     tool_trust.set_persistent(req.persistent)
     return ChatService.trust_state(None)
+
+
+@router.post("/tools/trust/session")
+def tools_trust_grant(req: TrustGrantRequest) -> Dict[str, Any]:
+    """Grant standing writes for this session only (Agent auto-approve)."""
+    if not req.session_id:
+        raise HTTPException(status_code=400, detail="A session id is required.")
+    return ChatService.grant_session_trust(req.session_id)
 
 
 @router.post("/tools/trust/revoke-session")
@@ -145,6 +162,16 @@ def context(session_id: Optional[str] = None) -> Dict[str, Any]:
     return ChatService.context_usage(session_id)
 
 
+class CompactRequest(BaseModel):
+    session_id: Optional[str] = None
+
+
+@router.post("/compact")
+def compact(req: CompactRequest) -> Dict[str, Any]:
+    """Compact one saved session at the reader's request."""
+    return ChatService.compact_context(req.session_id)
+
+
 class LoadModelRequest(BaseModel):
     checkpoint_path: str
     device: Optional[str] = None
@@ -170,6 +197,41 @@ class ChatRequest(BaseModel):
     # short | normal | detailed. Scales the reply's token budget; omitted means
     # the configured default (token_budget.verbosity) applies.
     verbosity: Optional[str] = None
+    # Explicit Agent task choice: apply routine writes without a prompt for
+    # this run only. Deletes still ask.
+    auto_approve_writes: bool = False
+    # Explicit Agent task choice: skip the per-command prompt for this run only.
+    full_access: bool = False
+    # Which Agent task this turn belongs to, so a model-created sub-agent can
+    # become a child of that run and commands can be attributed to it.
+    agent_task_id: Optional[str] = None
+    # The task's workspace; empty falls back to the parent task or the sidecar cwd.
+    workspace: Optional[str] = None
+    # Private Agent context (workspace, attached prompt skills). Appended to
+    # the system prompt for this turn only; never shown in the transcript.
+    system_addendum: Optional[str] = None
+
+
+class CompareRequest(BaseModel):
+    user_text: str
+    slug: str
+    model: str
+    system_prompt: Optional[str] = None
+    max_tokens: int = 512
+
+
+@router.post("/compare")
+def compare(req: CompareRequest) -> Dict[str, Any]:
+    """One reply from another model, for the Compare dialog. Nothing is stored."""
+    from api.services.compare_service import CompareService
+
+    return CompareService.compare(
+        req.user_text,
+        req.slug,
+        req.model,
+        req.system_prompt or "",
+        req.max_tokens,
+    )
 
 
 @router.get("/status")
@@ -239,6 +301,11 @@ async def stream_chat(req: ChatRequest) -> EventSourceResponse:
             req.continuation,
             req.display,
             req.verbosity,
+            req.full_access,
+            req.auto_approve_writes,
+            req.agent_task_id,
+            req.workspace,
+            req.system_addendum,
         ),
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

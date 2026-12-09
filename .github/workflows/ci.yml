@@ -23,6 +23,8 @@ jobs:
       - name: Verify version manifests
         run: python scripts/set_version.py check
       - run: python -m pytest tests -q
+      - name: Test startup summaries and vision
+        run: python -m pytest tests/test_session_summaries.py tests/test_vision_capability.py -q
       - name: Package TUI smoke test
         run: python scripts/package_tui.py --output /tmp/dizel-tui
 
@@ -39,6 +41,12 @@ jobs:
       - name: Install dependencies
         working-directory: inference/gui
         run: npm ci --ignore-scripts
+      - name: Test Python discovery
+        working-directory: inference/gui
+        run: npm run test:discovery
+      - name: Check initial GUI chunks
+        working-directory: inference/gui
+        run: npm run test:chunks
       - name: Build
         working-directory: inference/gui
         run: npm run build

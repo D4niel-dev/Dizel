@@ -6,6 +6,8 @@
  */
 
 import type {
+  AgentTask,
+  AgentWorkspace,
   ChatStatus,
   LoadState,
   ModelEntry,
@@ -38,6 +40,15 @@ export async function initApi(): Promise<void> {
 
 function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
   return { "Content-Type": "application/json", "X-Dizel-Token": token, ...extra };
+}
+
+/** Raw fetch with the sidecar base URL and token — for streams (SSE). */
+export async function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  if (!base) await initApi();
+  return fetch(`${base}${path}`, {
+    ...init,
+    headers: authHeaders(init.headers as Record<string, string> | undefined),
+  });
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -124,11 +135,41 @@ export interface ScorecardRunState {
   path: string;
 }
 
-export const startScorecardRun = () =>
-  request<{ started: boolean; total?: number; error?: string }>(
+export const startScorecardRun = (target?: {
+  provider?: string;
+  model?: string;
+  mode?: string;
+}) =>
+  request<{ started: boolean; total?: number; error?: string; target?: string }>(
     "/models/scorecard/run",
-    { method: "POST" },
+    { method: "POST", body: JSON.stringify(target ?? {}) },
   );
+
+/** Summaries keyed by scorecard target ("provider:slug/model" or a path). */
+export interface SuiteInfo {
+  core: { cases: number; version: number };
+  modes: {
+    id: string;
+    label: string;
+    cases: number;
+    mode: string;
+    speed: string;
+    effort: string;
+  }[];
+}
+
+/** Case counts and mode list derived from the benchmark files on disk. */
+export const getSuites = () => request<SuiteInfo>("/models/suites");
+
+/** All stored cards, including `#mode:` variants that are not in the picker. */
+export const getAllScorecards = () =>
+  request<Record<string, ScorecardSummary | null>>("/models/scorecards/all");
+
+export const getScorecardSummaries = (paths: string[]) =>
+  request<Record<string, ScorecardSummary | null>>("/models/scorecards", {
+    method: "POST",
+    body: JSON.stringify({ paths }),
+  });
 
 export const scorecardRunStatus = () =>
   request<ScorecardRunState>("/models/scorecard/run");
@@ -195,6 +236,44 @@ export interface GitDiffPayload {
   prompt?: string;
   display?: string;
 }
+
+export interface GitStatusPayload {
+  available: boolean;
+  branch: string;
+  root: string;
+  files: { status: string; path: string }[];
+  error: string;
+}
+
+export const gitStatus = (path = "") =>
+  request<GitStatusPayload>(
+    "/project/git/status" + (path ? `?path=${encodeURIComponent(path)}` : ""),
+  );
+
+export interface ProjectFilePayload {
+  path: string;
+  text: string;
+  lines: number;
+}
+
+export interface PreviewVersion {
+  id: string;
+  saved: number;
+  bytes: number;
+}
+
+export const getPreviewVersions = (workspace: string, path: string) =>
+  request<{ items: PreviewVersion[] }>(
+    `/agent/preview/versions?workspace=${encodeURIComponent(workspace)}&path=${encodeURIComponent(path)}`,
+  );
+
+export const getPreviewVersion = (workspace: string, path: string, id: string) =>
+  request<{ id: string; path: string; saved: number; text: string }>(
+    `/agent/preview/version?workspace=${encodeURIComponent(workspace)}&path=${encodeURIComponent(path)}&id=${encodeURIComponent(id)}`,
+  );
+
+export const readProjectFile = (path: string) =>
+  request<ProjectFilePayload>(`/project/file?path=${encodeURIComponent(path)}`);
 
 export const gitDiff = (mode: "review" | "staged") =>
   request<GitDiffPayload>(`/project/git/diff?mode=${mode}`);
@@ -358,6 +437,8 @@ export interface UsageWindow {
 
 export interface ToolState {
   enabled: boolean;
+  /** Advertise only the core tools — small local models stall on a long menu. */
+  compact: boolean;
   available: string[];
 }
 
@@ -375,10 +456,10 @@ export const capabilities = () =>
 
 export const toolsState = () => request<ToolState>("/chat/tools");
 
-export const setTools = (enabled: boolean) =>
+export const setTools = (enabled: boolean, compact?: boolean) =>
   request<ToolState>("/chat/tools", {
     method: "POST",
-    body: JSON.stringify({ enabled }),
+    body: JSON.stringify(compact === undefined ? { enabled } : { enabled, compact }),
   });
 
 export interface TrustState {
@@ -409,6 +490,12 @@ export const setTrustPersistent = (persistent: boolean) =>
     body: JSON.stringify({ persistent }),
   });
 
+export const grantSessionTrust = (sessionId: string) =>
+  request<TrustState>("/chat/tools/trust/session", {
+    method: "POST",
+    body: JSON.stringify({ session_id: sessionId }),
+  });
+
 export const revokeSessionTrust = (sessionId: string) =>
   request<TrustState>("/chat/tools/trust/revoke-session", {
     method: "POST",
@@ -427,6 +514,17 @@ export const contextUsage = (sessionId?: string | null) =>
   request<ContextUsage>(
     `/chat/context${sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ""}`,
   );
+
+export const compactContext = (sessionId: string) =>
+  request<{
+    ok: boolean;
+    reason?: string;
+    summary?: string;
+    usage: ContextUsage;
+  }>("/chat/compact", {
+    method: "POST",
+    body: JSON.stringify({ session_id: sessionId }),
+  });
 
 // ── Config ──────────────────────────────────────────────────────────────────
 
@@ -474,6 +572,8 @@ export const setProviderKey = (
   apiKey: string,
   model: string,
   custom?: { name: string; url: string },
+  /** False stores the key without making this provider the active one. */
+  activate = true,
 ) =>
   request<{ status: string; provider: string; has_key: boolean }>("/providers/key", {
     method: "POST",
@@ -481,15 +581,26 @@ export const setProviderKey = (
       provider,
       api_key: apiKey,
       model,
+      activate,
       custom_name: custom?.name ?? "",
       custom_url: custom?.url ?? "",
     }),
   });
 
-export const listProviderModels = (slug: string) =>
-  request<{ models: { id: string; name: string }[] }>(
-    `/providers/models?slug=${encodeURIComponent(slug)}`,
+export const compareWithModel = (payload: {
+  user_text: string;
+  slug: string;
+  model: string;
+}) =>
+  request<{ text: string; model: string; provider: string; elapsed_ms: number }>(
+    "/chat/compare",
+    { method: "POST", body: JSON.stringify(payload) },
   );
+
+export const listProviderModels = (slug: string) =>
+  request<{
+    models: { id: string; name: string; context_length?: number; detected?: boolean }[];
+  }>(`/providers/models?slug=${encodeURIComponent(slug)}`);
 
 export const getPrompts = () =>
   request<{ system_prompt: string; mode_prompt: string; mode: string }>("/chat/prompts");
@@ -701,6 +812,172 @@ export async function transcribeAudio(blob: Blob): Promise<{ text: string; langu
   return (await response.json()) as { text: string; language?: string };
 }
 
+// ── Agent tasks ────────────────────────────────────────────────────────────
+
+export const listAgentTasks = () =>
+  request<{ items: AgentTask[] }>("/agent/tasks");
+
+export const createAgentTask = (input: {
+  goal: string;
+  title?: string;
+  workspace?: string;
+  autonomy?: "ask" | "auto" | "full";
+  parent_id?: string;
+}) =>
+  request<AgentTask>("/agent/tasks", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+
+export const updateAgentTask = (id: string, patch: Partial<AgentTask>) =>
+  request<AgentTask>(`/agent/tasks/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+
+export const deleteAgentTask = (id: string) =>
+  request<{ status: string }>(`/agent/tasks/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+
+export const getAgentWorkspace = () => request<AgentWorkspace>("/agent/workspace");
+
+export const setAgentWorkspace = (path: string) =>
+  request<AgentWorkspace>("/agent/workspace", {
+    method: "POST",
+    body: JSON.stringify({ path }),
+  });
+
+export const resetAgentWorkspace = () =>
+  request<AgentWorkspace>("/agent/workspace", { method: "DELETE" });
+
+// ── Agent terminal ──────────────────────────────────────────────────────────
+
+export interface TerminalChunk {
+  stream: "stdout" | "stderr" | "system";
+  text: string;
+}
+
+export interface TerminalRunData {
+  id: string;
+  command: string;
+  cwd: string;
+  shell: string;
+  timeout: number;
+  source: string;
+  task_id: string;
+  status: "running" | "done" | "failed" | "stopped" | "timed_out";
+  exit_code: number | null;
+  created: number;
+  ended: number;
+  elapsed_ms: number;
+  chunks: TerminalChunk[];
+  output: string;
+  error: string;
+}
+
+export interface TerminalSessionData {
+  id: string;
+  root: string;
+  shell: string;
+  active_run_id: string;
+  revision: number;
+  runs: TerminalRunData[];
+  run?: TerminalRunData;
+}
+
+export const openTerminalSession = (workspace: string, shell = "") =>
+  request<TerminalSessionData>("/agent/terminal/session", {
+    method: "POST",
+    body: JSON.stringify({ workspace, shell }),
+  });
+
+export const getTerminalSession = (workspace: string, shell = "") =>
+  request<TerminalSessionData>(
+    `/agent/terminal/session?workspace=${encodeURIComponent(workspace)}&shell=${encodeURIComponent(shell)}`,
+  );
+
+export const runTerminalCommand = (workspace: string, command: string, shell = "") =>
+  request<TerminalSessionData>("/agent/terminal/run", {
+    method: "POST",
+    body: JSON.stringify({ workspace, shell, command, timeout: 120, source: "user" }),
+  });
+
+export const stopTerminalRun = (runId: string) =>
+  request<{ stopped: boolean; session: TerminalSessionData }>(
+    `/agent/terminal/runs/${encodeURIComponent(runId)}/stop`,
+    { method: "POST" },
+  );
+
+export const clearTerminal = (workspace: string, shell = "") =>
+  request<TerminalSessionData>("/agent/terminal/clear", {
+    method: "POST",
+    body: JSON.stringify({ workspace, shell }),
+  });
+
+// ── Live preview ────────────────────────────────────────────────────────────
+
+export interface PreviewData {
+  id: string;
+  root: string;
+  mode: "static" | "command" | "";
+  status: "starting" | "ready" | "failed" | "stopped";
+  url: string;
+  target: string;
+  entry: string;
+  command: string;
+  error: string;
+  output: string;
+  port: number;
+  started: string;
+}
+
+export interface PreviewEntry {
+  path: string;
+  name: string;
+}
+
+export interface PreviewCommand {
+  name: string;
+  command: string;
+}
+
+export interface PreviewSuggestions {
+  files: PreviewEntry[];
+  commands: PreviewCommand[];
+}
+
+export const getPreview = (workspace: string) =>
+  request<{ preview: PreviewData | null }>(
+    `/agent/preview?workspace=${encodeURIComponent(workspace)}`,
+  );
+
+export const getPreviewSuggestions = (workspace: string) =>
+  request<PreviewSuggestions>(
+    `/agent/preview/suggestions?workspace=${encodeURIComponent(workspace)}`,
+  );
+
+export const startPreview = (
+  workspace: string,
+  options: { target?: string; command?: string; cwd?: string; timeout?: number } = {},
+) =>
+  request<{ preview: PreviewData }>("/agent/preview/start", {
+    method: "POST",
+    body: JSON.stringify({
+      workspace,
+      target: options.target ?? "",
+      command: options.command ?? "",
+      cwd: options.cwd ?? "",
+      timeout: options.timeout ?? 30,
+    }),
+  });
+
+export const stopPreview = (workspace: string) =>
+  request<{ stopped: boolean }>("/agent/preview/stop", {
+    method: "POST",
+    body: JSON.stringify({ workspace }),
+  });
+
 // ── Streaming ───────────────────────────────────────────────────────────────
 
 const FRAME_BREAK = /\r?\n\r?\n/;
@@ -720,6 +997,11 @@ export async function streamChat(
   attachments: string[] = [],
   display?: { text: string; skills: { name: string; title: string; args?: string }[] },
   verbosity?: Verbosity,
+  fullAccess = false,
+  autoApproveWrites = false,
+  agentTaskId?: string | null,
+  workspace?: string,
+  systemAddendum?: string,
 ): Promise<void> {
   if (!base) await initApi();
 
@@ -733,6 +1015,11 @@ export async function streamChat(
       continuation,
       display,
       verbosity,
+      full_access: fullAccess,
+      auto_approve_writes: autoApproveWrites,
+      agent_task_id: agentTaskId || undefined,
+      workspace: workspace || undefined,
+      system_addendum: systemAddendum || undefined,
     }),
     signal,
   });

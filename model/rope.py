@@ -75,12 +75,18 @@ class RotaryPositionalEmbedding(nn.Module):
         if seq_len > self._cached_seq_len:
             self._build_cache(seq_len)
 
-        cos = self.cos_cache[:seq_len]  # (T, head_dim)
-        sin = self.sin_cache[:seq_len]  # (T, head_dim)
+        cos = self.cos_cache[:seq_len]  # (T, head_dim), float32
+        sin = self.sin_cache[:seq_len]
 
-        # Broadcast: (T, head_dim) → works with (B, H, T, head_dim) via broadcasting
-        q_rot = (q * cos) + (_rotate_half(q) * sin)
-        k_rot = (k * cos) + (_rotate_half(k) * sin)
+        # Rotate in float32 for stability, then return the input dtype.  Without
+        # the cast back, the fp32 cache would promote q/k to fp32 and silently
+        # disable the flash/efficient SDPA kernels during bf16/fp16 training.
+        input_dtype = q.dtype
+        qf = q.float()
+        kf = k.float()
+        # Broadcast: (T, head_dim) → works with (B, H, T, head_dim).
+        q_rot = ((qf * cos) + (_rotate_half(qf) * sin)).to(input_dtype)
+        k_rot = ((kf * cos) + (_rotate_half(kf) * sin)).to(input_dtype)
 
         return q_rot, k_rot
 

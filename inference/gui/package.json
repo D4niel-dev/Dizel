@@ -1,8 +1,8 @@
 {
   "name": "dizel-gui",
-  "version": "2.0.4",
+  "version": "2.0.5",
   "private": true,
-  "description": "Dizel \u2014 desktop application",
+  "description": "Dizel — desktop application",
   "author": "D4niel-dev",
   "license": "MIT",
   "type": "module",
@@ -13,6 +13,9 @@
     "typecheck": "tsc --noEmit",
     "smoke": "node scripts/run-smoke.cjs",
     "test:preload": "node scripts/test-preload.cjs",
+    "test:discovery": "node scripts/test-python-discovery.cjs",
+    "test:sidecar-error": "npm run build && node scripts/run-smoke.cjs --sidecar-error --delay 3000 --timeout 30000",
+    "test:chunks": "npm run build && node scripts/check-chunks.cjs",
     "dist": "npm run build && electron-builder --win --x64 --publish never",
     "pack:tui": "python ../../scripts/package_tui.py"
   },
@@ -22,6 +25,8 @@
     "public/**/*"
   ],
   "dependencies": {
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
     "electron-updater": "^6.8.11",
     "highlight.js": "^11.10.0",
     "lottie-web": "^5.13.0",

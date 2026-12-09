@@ -8,6 +8,7 @@ The phase-specific losses stay in sft_v16.py, distill_v16.py and dpo_v16.py.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from contextlib import nullcontext
@@ -19,18 +20,24 @@ from torch.amp import GradScaler
 from torch.utils.data import DataLoader
 
 from training.posttrain_checkpoint_v16 import (
+    flush_checkpoint_syncs,
+    queue_checkpoint_sync,
     save_posttrain_checkpoint,
-    sync_checkpoint_to_drive,
 )
 
 __all__ = [
     "load_jsonl_records",
+    "file_sha256",
     "split_indices",
     "split_records",
+    "stable_split_fraction",
+    "split_records_stable",
+    "log_router_health",
     "build_optimizer",
     "make_amp_context",
     "ResumableBatchStream",
     "save_and_sync",
+    "flush_checkpoint_syncs",
     "load_hf_token_from_dotenv",
 ]
 
@@ -135,20 +142,148 @@ def split_records(records: list[dict], val_fraction: float, seed: int):
     )
 
 
+def file_sha256(path: str) -> str:
+    """Streaming SHA-256 used to lock a resume to its exact input file."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def stable_split_fraction(key: str, seed: int) -> float:
+    """Map a stable record key to [0, 1) independently of file order.
+
+    Using a threshold rather than a per-file shuffle keeps the same record on
+    the same side of the split across SFT, KD, and DPO even though each phase
+    materialises a different subset of the corpus.
+    """
+    if not key:
+        raise ValueError("stable_split_fraction requires a non-empty key")
+    digest = hashlib.sha256(f"{int(seed)}:{key}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") / float(1 << 64)
+
+
+def split_records_stable(
+    records: list[dict],
+    val_fraction: float,
+    seed: int,
+    key_fn: Callable[[dict], str],
+):
+    """Hash-threshold split shared by every post-training phase.
+
+    ``key_fn`` must return the same key for a conversation and for a DPO pair
+    derived from it (see ``prompt_hash_for_record``).  Records whose key is
+    missing fall back to their position, which is still deterministic for a
+    single file but cannot align across phases.
+    """
+    if not records:
+        raise ValueError("Cannot split an empty post-training dataset")
+    fraction = max(0.0, min(0.5, float(val_fraction)))
+    keyed = []
+    for index, record in enumerate(records):
+        key = key_fn(record) or f"index:{index}"
+        keyed.append((stable_split_fraction(key, seed), index, record))
+
+    val_rows = [row for row in keyed if row[0] < fraction]
+    train_rows = [row for row in keyed if row[0] >= fraction]
+
+    # A threshold can produce an empty side on a tiny or skewed dataset.
+    # Move exactly one record so callers always have both sides.
+    if len(records) > 1 and not val_rows:
+        train_rows.sort(key=lambda row: (row[0], row[1]))
+        val_rows = [train_rows.pop(0)]
+    if len(records) > 1 and not train_rows:
+        val_rows.sort(key=lambda row: (row[0], row[1]))
+        train_rows = [val_rows.pop()]
+
+    return (
+        [record for _, _, record in train_rows],
+        [record for _, _, record in val_rows],
+    )
+
+
+def log_router_health(aux, step: int, csv_path: Optional[str] = None):
+    """Format router utilization and append per-expert rows to a CSV.
+
+    Gate 1 ("no expert below 5%") must be measured on real tokens, so callers
+    pass the aux dict produced by a forward with ``attention_mask``.  Returns
+    a compact console summary, or ``None`` when the model is dense.
+    """
+    if not aux or "top1_counts" not in aux:
+        return None
+    top1 = aux["top1_counts"].detach().float().cpu()
+    top2 = aux["top2_counts"].detach().float().cpu()
+    entropy = aux["router_entropy"].detach().float().cpu()
+    num_layers = int(top1.shape[0])
+    min_share = float("inf")
+    max_share = 0.0
+    rows = []
+    for layer in range(num_layers):
+        total1 = float(top1[layer].sum().item()) or 1.0
+        total2 = float(top2[layer].sum().item()) or 1.0
+        for expert in range(int(top1.shape[1])):
+            share1 = float(top1[layer, expert].item()) / total1
+            share2 = float(top2[layer, expert].item()) / total2
+            min_share = min(min_share, share1)
+            max_share = max(max_share, share1)
+            rows.append((step, layer, expert, share1, share2))
+    if csv_path:
+        write_header = not os.path.exists(csv_path)
+        with open(csv_path, "a", encoding="utf-8", newline="") as handle:
+            if write_header:
+                handle.write(
+                    "step,layer,expert,top1_fraction,top2_fraction\n"
+                )
+            for row in rows:
+                handle.write(
+                    f"{row[0]},{row[1]},{row[2]},{row[3]:.6f},{row[4]:.6f}\n"
+                )
+    mean_entropy = float(entropy.mean().item()) if num_layers else 0.0
+    return (
+        f"router top1 min {min_share:.3f} max {max_share:.3f} "
+        f"entropy {mean_entropy:.3f}"
+    )
+
+
 def build_optimizer(model, cfg) -> optim.Optimizer:
     decay, no_decay = [], []
+    is_cuda = False
     for _, param in model.named_parameters():
+        if param.is_cuda:
+            is_cuda = True
         if not param.requires_grad:
             continue
         if param.ndim >= 2:
             decay.append(param)
         else:
             no_decay.append(param)
+    groups = [
+        {"params": decay, "weight_decay": float(cfg.weight_decay)},
+        {"params": no_decay, "weight_decay": 0.0},
+    ]
+    kind = str(getattr(cfg, "optim", "adamw") or "adamw").lower()
+    if kind == "adamw8bit":
+        if is_cuda:
+            try:
+                import bitsandbytes as bnb  # type: ignore[import-not-found]
+
+                return bnb.optim.AdamW8bit(
+                    groups,
+                    lr=float(cfg.lr),
+                    betas=(0.9, 0.95),
+                    eps=1e-8,
+                )
+            except ImportError:
+                print(
+                    "  [posttrain] bitsandbytes not installed; falling back to fp32 AdamW"
+                )
+        else:
+            print("  [posttrain] adamw8bit requires CUDA; using fp32 AdamW on CPU")
+    elif kind != "adamw":
+        raise ValueError(f"Unsupported optimizer {kind!r}; expected 'adamw' or 'adamw8bit'")
     return optim.AdamW(
-        [
-            {"params": decay, "weight_decay": float(cfg.weight_decay)},
-            {"params": no_decay, "weight_decay": 0.0},
-        ],
+        groups,
         lr=float(cfg.lr),
         betas=(0.9, 0.95),
         eps=1e-8,
@@ -277,6 +412,9 @@ def save_and_sync(
     base_checkpoint: Optional[str] = None,
     reference_checkpoint: Optional[str] = None,
     drive_dir: str = "",
+    tokens_seen: Optional[int] = None,
+    resume_signature: Optional[dict] = None,
+    extra_meta: Optional[dict] = None,
 ):
     save_posttrain_checkpoint(
         model=model,
@@ -296,7 +434,10 @@ def save_and_sync(
         phase_tag=phase_tag,
         base_checkpoint=base_checkpoint,
         reference_checkpoint=reference_checkpoint,
+        tokens_seen=tokens_seen,
+        resume_signature=resume_signature,
+        extra_meta=extra_meta,
     )
     if drive_dir:
-        sync_checkpoint_to_drive(path, drive_dir)
+        queue_checkpoint_sync(path, drive_dir)
     return path

@@ -63,6 +63,9 @@ class Scorer:
         elif method == ScoringMethod.CONTAINS:
             return 1.0 if expected.lower() in actual.lower() else 0.0
 
+        elif method == ScoringMethod.MULTIPLE_CHOICE:
+            return self._multiple_choice_match(expected, actual)
+
         elif method == ScoringMethod.SIMILARITY:
             return self._similarity(expected, actual)
 
@@ -83,6 +86,31 @@ class Scorer:
         return 0.0
 
     @staticmethod
+    def _multiple_choice_match(expected: str, actual: str) -> float:
+        """Match the announced choice letter, not a bare substring.
+
+        ``contains`` on a one-letter key is meaningless: expected ``"C"``
+        passed on any output containing the word "correct".  The answer has to
+        name the letter, e.g. ``"B. 4"``, ``"(B) 4"`` or ``"the answer is B"``.
+        """
+        key = expected.strip().upper()[:1]
+        if not key:
+            return 0.0
+        text = actual.replace("*", "").replace("`", "").strip()
+        if text.strip(" .").upper() == key:
+            return 1.0
+        patterns = (
+            r"(?i)\b(?:answer|choice|option)\b\s*(?:is|:)?\s*\(?([A-J])\b",
+            r"^\s*\(([A-J])\)",
+            r"(?i)^\s*([A-J])\s*[.):,]",
+        )
+        for pattern in patterns:
+            match = re.search(pattern, text)
+            if match:
+                return 1.0 if match.group(1).upper() == key else 0.0
+        return 0.0
+
+    @staticmethod
     def _similarity(expected: str, actual: str) -> float:
         """Fuzzy string similarity using SequenceMatcher."""
         return SequenceMatcher(None, expected.lower(), actual.lower()).ratio()
@@ -91,6 +119,9 @@ class Scorer:
     def _numeric_match(expected: str, actual: str, tolerance: float) -> float:
         """Check if numeric values match within tolerance."""
         try:
+            # "57,500" is one number, not 57 and 500.
+            expected = expected.replace(",", "")
+            actual = actual.replace(",", "")
             exp_nums = [float(x) for x in re.findall(r"-?\d+\.?\d*", expected)]
             act_nums = [float(x) for x in re.findall(r"-?\d+\.?\d*", actual)]
             if not exp_nums or not act_nums:

@@ -19,6 +19,8 @@ class ApplyProfileEffortTests(unittest.TestCase):
         manager._active_mode = "Fast"
         manager._active_thinking_effort = "medium"
         manager._active_profile = None
+        # apply_profile branches on the provider to pick the thinking clause.
+        manager._provider_slug = "local"
 
         manager.apply_profile("Dizel", "Thinking", "high")
 

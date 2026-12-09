@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 
+import { ContentSwap } from "./ContentSwap";
 import { Icon } from "./Icon";
 import { callMcpTool, mcpTools, setTools } from "../services/api";
 import type { McpPluginCatalog, McpPluginServer, McpPluginTool } from "../services/api";
@@ -406,15 +407,6 @@ export function PluginsDialog() {
     };
   }, [open, reloadKey]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") close();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [open, close]);
-
   const filtered = useMemo(() => {
     const servers = catalog?.servers ?? [];
     const needle = query.trim().toLowerCase();
@@ -430,8 +422,6 @@ export function PluginsDialog() {
       }))
       .filter((server) => server.tools.length > 0);
   }, [catalog, query]);
-
-  if (!open) return null;
 
   const [selectedServerId, selectedToolName] = splitKey(selected);
   const selectedServer = catalog?.servers.find(
@@ -467,17 +457,8 @@ export function PluginsDialog() {
   };
 
   return (
-    <div
-      className="modal-backdrop"
-      onMouseDown={(event) => event.target === event.currentTarget && close()}
-    >
-      <div
-        className="modal plugins-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-label="Plugins"
-      >
-        <div className="modal-head plugins-head">
+    <>
+      <div className="modal-head plugins-head">
           <h2>
             <Icon name="plug" size={15} /> Plugins
           </h2>
@@ -600,7 +581,7 @@ export function PluginsDialog() {
               </div>
             </aside>
 
-            <section className="plugins-detail">
+            <ContentSwap swapKey={selected || "catalog"} className="plugins-detail">
               {selectedServer && selectedTool ? (
                 <ToolPanel
                   key={selected}
@@ -623,10 +604,9 @@ export function PluginsDialog() {
                   </button>
                 </div>
               )}
-            </section>
+            </ContentSwap>
           </div>
         )}
-      </div>
-    </div>
+    </>
   );
 }

@@ -4,6 +4,8 @@ export interface SystemStats {
   ramUsedMb: number;
   ramTotalMb: number;
   platform: string;
+  /** The machine's name, shown in the workbench instead of a folder label. */
+  hostname?: string;
   uptimeSec: number;
 }
 
@@ -15,10 +17,12 @@ export interface ProviderInfo {
   active: boolean;
   configured: boolean;
   model: string;
-  /** Typical context window for this vendor; local models report their own. */
+  /** Window for the active model: detected, known, or the vendor default. */
   context_limit?: number | null;
   /** Saved per-provider override, when one exists. */
   context_limit_override?: number | null;
+  /** True when the number came from the provider rather than a table. */
+  context_detected?: boolean;
 }
 
 export interface ModelFacts {
@@ -55,6 +59,72 @@ export type WorkspaceView =
   | "Archived"
   | "Library"
   | "Monitor";
+
+/** The two primary surfaces. Workspaces live inside Chat; Agent is a peer. */
+export type Surface = "chat" | "agent";
+
+export type AgentStatus =
+  | "queued"
+  | "running"
+  | "waiting"
+  | "done"
+  | "failed"
+  | "stopped"
+  | "paused";
+
+export type AgentFilter = "active" | "done" | "all";
+
+export type AgentStepStatus = "pending" | "active" | "done" | "failed";
+
+export interface AgentStep {
+  text: string;
+  status: AgentStepStatus;
+}
+
+export interface AgentActivity {
+  id?: string | number;
+  name?: string;
+  detail?: string;
+  status?: ToolStatus;
+  path?: string;
+  action?: string;
+  additions?: number;
+  deletions?: number;
+  text?: string;
+}
+
+export interface AgentArtifact {
+  path: string;
+  action: "write" | "edit" | "delete";
+  additions?: number;
+  deletions?: number;
+}
+
+export interface AgentTask {
+  id: string;
+  title: string;
+  goal: string;
+  workspace: string;
+  autonomy: "ask" | "auto" | "full";
+  /** Set on tasks spawned from a top-level task's workbench. */
+  parent_id?: string;
+  status: AgentStatus;
+  created: string;
+  updated: string;
+  session_id: string;
+  plan: AgentStep[];
+  activity: AgentActivity[];
+  artifacts: AgentArtifact[];
+  result: string;
+  error: string;
+  elapsed_ms: number;
+}
+
+export interface AgentWorkspace {
+  root: string;
+  default: string;
+  is_default: boolean;
+}
 
 export interface SavedPrompt {
   id: string;
@@ -114,6 +184,8 @@ export interface Prefs {
   messageCorners: "rounded" | "soft" | "sharp";
   /** Model name in each reply's meta line. */
   showModelTag: boolean;
+  /** Collapse the header's model pill into the status bar toggle once loaded. */
+  modelPillCollapse: boolean;
   /** How streamed reply text is smoothed as it arrives. */
   typingAnimation: "off" | "fast" | "smooth" | "cinematic";
   /** Focus the composer when a chat opens or the app is ready. */
@@ -205,6 +277,20 @@ export interface ScorecardSummary {
   tok_per_s: number;
   evaluated_at: string;
   by_category: Record<string, number>;
+  /** Present on cards written after the protocol was pinned (v3). */
+  suite_version?: number;
+}
+
+export interface ScorecardCase {
+  id: string;
+  category: string;
+  passed: boolean;
+  score: number;
+  duration_ms: number;
+  /** Present on cards from suite v3 onward; older cards omit them. */
+  expected?: string;
+  actual?: string;
+  error?: string | null;
 }
 
 export interface Scorecard extends ScorecardSummary {
@@ -213,13 +299,9 @@ export interface Scorecard extends ScorecardSummary {
   checkpoint: string;
   suite: string;
   suite_version: number;
-  cases: {
-    id: string;
-    category: string;
-    passed: boolean;
-    score: number;
-    duration_ms: number;
-  }[];
+  /** The pinned protocol a v3 card was measured under. */
+  eval_settings?: Record<string, unknown>;
+  cases: ScorecardCase[];
 }
 
 export interface RecentModelEntry extends ModelEntry {
@@ -277,11 +359,20 @@ export interface ToolPayload {
   old?: string;
   new?: string;
   replacement_truncated?: boolean;
+  /** The running local preview a `preview` call opened. */
+  preview_url?: string;
+  preview_kind?: "static" | "command" | "";
+  preview_workspace?: string;
+  preview_target?: string;
+  preview_id?: string;
 }
 
 export interface ToolCall extends ToolPayload {
   id: string;
   status: ToolStatus;
+  /** Index of the reasoning phase that asked for it, so the transcript can put
+   *  a tool under the thought that led to it instead of after every thought. */
+  phase?: number;
   /** Debug fixture: not a real tool call. */
   synthetic?: boolean;
 }
@@ -304,6 +395,39 @@ export interface PlanApproval {
   task: string;
   steps: string[];
   /** Debug fixture: resolve locally instead of answering a server request. */
+  synthetic?: boolean;
+}
+
+export interface CommandApproval {
+  id: string;
+  tool: string;
+  command: string;
+  cwd: string;
+  shell: string;
+  timeout: number;
+  toolId?: number | string;
+  /** The shared Agent terminal session the command will run in. */
+  sessionId?: string;
+  /** "agent", "user", or "preview" for the live preview process. */
+  source?: string;
+  /** Set when a sub-agent asked for the command. */
+  subagentId?: string;
+  subagentTitle?: string;
+}
+
+/** One model-delegated child run, shown live in the parent transcript. */
+export interface SubagentRun {
+  id: string;
+  title: string;
+  goal: string;
+  status: "running" | "waiting" | "done" | "failed" | "stopped";
+  detail?: string;
+  result?: string;
+  error?: string;
+  started?: number;
+  elapsedMs?: number;
+  toolCount?: number;
+  /** Debug fixture: no child task exists behind this card. */
   synthetic?: boolean;
 }
 
@@ -330,6 +454,13 @@ export interface MessageDisplay {
   skills: SkillChip[];
 }
 
+export interface ThoughtSegment {
+  text: string;
+  startedAt: number;
+  /** Filled when the phase ends, so the block can say "Thought for 6s". */
+  ms?: number;
+}
+
 export interface Message {
   id: string;
   role: Role;
@@ -338,8 +469,17 @@ export interface Message {
   streaming?: boolean;
   failed?: boolean;
   durationMs?: number;
+  /** When the turn stopped streaming. `createdAt` → this is the whole turn,
+   *  including tool rounds, which is what "Worked for 48s" reports. */
+  finishedAt?: number;
   /** Reasoning streamed before the answer, when the model exposes one. */
   thinking?: string;
+  /** True between the first reasoning chunk and the first answer token. Tools
+   *  only run once this is false, so the Thought block must not spin then. */
+  thinkingPending?: boolean;
+  /** One entry per reasoning phase. A tool round thinks again, so a turn can
+   *  hold several — each gets its own Thought block. */
+  thoughts?: ThoughtSegment[];
   /** Wall-clock start of the reasoning phase, for the live Thinking clock. */
   thoughtStartedAt?: number;
   /** Time spent in that reasoning phase before the first answer token. */
@@ -362,7 +502,12 @@ export interface Message {
   display?: MessageDisplay;
   /** Tool calls this turn made, in execution order. */
   tools?: ToolCall[];
+  /** Child runs this turn delegated to, in execution order. */
+  subagents?: SubagentRun[];
 }
+
+export type StartupPhase = "shell" | "connected" | "hydrated";
+export type VisionState = "probing" | "confirmed" | "heuristic" | "unsupported";
 
 export interface ModelInfo {
   provider?: string;
@@ -373,6 +518,12 @@ export interface ModelInfo {
   ctx_assumed?: boolean;
   /** Whether the loaded model can accept image input. */
   vision?: boolean;
+  vision_state?: VisionState;
+  /** True when the provider reports a native reasoning channel. Absent means
+   *  "the provider did not say", which keeps the effort control hidden. */
+  thinking?: boolean;
+  /** Reply budget "auto" resolves to for this model. */
+  auto_output_tokens?: number;
   d_model?: number;
   n_layers?: number;
   n_heads?: number;
@@ -404,6 +555,7 @@ export interface SessionSummary {
   title: string;
   created: string;
   preview: string;
+  recent_summary: string;
   pinned: boolean;
   archived: boolean;
   tags: string[];
@@ -437,5 +589,36 @@ export type StreamEvent =
       deletions: number;
     }
   | { type: "plan"; id: string; task: string; steps: string[] }
+  | {
+      type: "command";
+      id: string;
+      tool_id: number;
+      tool: string;
+      command: string;
+      cwd: string;
+      shell: string;
+      timeout: number;
+      session_id?: string;
+      source?: string;
+      task_id?: string;
+      subagent_id?: string;
+      subagent_title?: string;
+    }
+  | {
+      type: "subagent";
+      phase: "start" | "update" | "done";
+      id: string;
+      title: string;
+      goal?: string;
+      status: SubagentRun["status"];
+      detail?: string;
+      result?: string;
+      error?: string;
+      started?: number;
+      elapsed_ms?: number;
+      tool_count?: number;
+      subagent_id?: string;
+      subagent_title?: string;
+    }
   | { type: "done"; text: string; session_id: string }
-  | { type: "error"; message: string };
+  | { type: "error"; message: string; session_id?: string };

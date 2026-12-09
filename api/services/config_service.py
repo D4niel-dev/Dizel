@@ -17,6 +17,17 @@ def redact_config(config: Dict[str, Any]) -> Dict[str, Any]:
     replaced with an empty string.
     """
     redacted = copy.deepcopy(config)
+
+    # Provider keys are encrypted at rest, but the ciphertext has no business
+    # travelling to a client either.
+    api = redacted.get("api_router")
+    if isinstance(api, dict):
+        if api.get("api_key"):
+            api["api_key"] = ""
+        keys = api.get("keys")
+        if isinstance(keys, dict):
+            api["keys"] = {str(slug): "" for slug in keys}
+
     mcp = redacted.get("mcp")
     servers = mcp.get("servers") if isinstance(mcp, dict) else None
     if not isinstance(servers, list):

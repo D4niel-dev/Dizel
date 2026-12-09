@@ -8,10 +8,15 @@ import time
 import pytest
 from fastapi import HTTPException
 
-from api.routes.chat import ToolApprovalRequest, tools_approve
+from api.routes.chat import (
+    ToolApprovalRequest,
+    TrustGrantRequest,
+    tools_approve,
+    tools_trust_grant,
+)
 from api.services.chat_service import ChatService
 from dizel_core import config_manager, tool_trust
-from dizel_core.tools import FileChange
+from dizel_core.tools import CommandChange, FileChange
 
 
 @pytest.fixture(autouse=True)
@@ -116,6 +121,30 @@ def test_trust_state_and_revoke():
     assert ChatService.trust_state(None) == {"persistent": True, "session_trusted": False}
     ChatService.revoke_session_trust("s1")
     assert ChatService.trust_state("s1")["session_trusted"] is False
+
+
+def test_grant_route_scopes_trust_to_one_session():
+    state = tools_trust_grant(TrustGrantRequest(session_id="s1"))
+    assert state == {"persistent": False, "session_trusted": True}
+    assert ChatService.trust_state("s2")["session_trusted"] is False
+    assert tool_trust.persistent_enabled() is False
+    with pytest.raises(HTTPException) as empty:
+        tools_trust_grant(TrustGrantRequest(session_id=""))
+    assert empty.value.status_code == 400
+
+
+def test_full_access_skips_the_command_gate_for_this_run_only():
+    events = []
+    change = CommandChange("run_command", "echo hi", ".", "powershell", 30)
+
+    assert (
+        ChatService._request_command_approval(
+            change, events.append, 7, full_access=True
+        )
+        is True
+    )
+    assert events == [{"type": "notice", "text": "Full access: echo hi"}]
+    assert ChatService._trusted_sessions == set()
 
 
 def test_approve_route_rejects_unknown_decisions_and_ids():

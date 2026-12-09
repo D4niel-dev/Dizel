@@ -1,14 +1,19 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 
 import { Composer } from "./Composer";
 import { Icon } from "./Icon";
-import { MessageBubble } from "./MessageBubble";
 import { ModelLoader } from "./ModelLoader";
 import { dayPart, greeting } from "../services/greeting";
 import { fillWelcome, sampleWelcome } from "../services/welcome";
 import { buildDigest } from "../services/digest";
 import type { IconName } from "./Icon";
 import { useChat } from "../store/chatStore";
+import { useOpenSession } from "../lib/useOpenSession";
+import { useReducedMotion } from "../hooks/useReducedMotion";
+
+const Transcript = lazy(() =>
+  import("./Transcript").then((module) => ({ default: module.Transcript })),
+);
 
 /**
  * Starters for a text-only model — Dizel 1.6 Flash Preview has no vision
@@ -41,7 +46,9 @@ const SUGGESTIONS: Suggestion[] = [
   { label: "Fix an error", icon: "alert", prompt: "Why does this fail: " },
 ];
 
-export function ChatView() {
+export function ChatView({ composerHostRef }: { composerHostRef: RefObject<HTMLDivElement> }) {
+  const reduced = useReducedMotion();
+  const scrollBehavior: ScrollBehavior = reduced ? "auto" : "smooth";
   const messages = useChat((s) => s.messages);
   const sessionId = useChat((s) => s.sessionId);
   const streaming = useChat((s) => s.streaming);
@@ -58,7 +65,7 @@ export function ChatView() {
   const booted = useChat((s) => s.booted);
   const loadStatus = useChat((s) => s.status?.load?.status);
   const recent = useChat((s) => s.recent);
-  const openSession = useChat((s) => s.openSession);
+  const openSession = useOpenSession();
   const setDraft = useChat((s) => s.setDraft);
   const chatEpoch = useChat((s) => s.chatEpoch);
   const [pills, setPills] = useState<Suggestion[]>(() => samplePills(SUGGESTIONS, PILLS_SHOWN));
@@ -109,7 +116,7 @@ export function ChatView() {
     const id = hits[wrapped].message.id;
     const node = document.querySelector(`[data-mid="${id}"]`);
     if (node) {
-      node.scrollIntoView({ block: "center", behavior: "smooth" });
+      node.scrollIntoView({ block: "center", behavior: scrollBehavior });
       setFlashId(id);
       window.setTimeout(() => setFlashId(null), 1200);
     }
@@ -161,7 +168,7 @@ export function ChatView() {
     if (!el) return;
     stickToBottom.current = true;
     setAwayFromBottom(false);
-    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    el.scrollTo({ top: el.scrollHeight, behavior: scrollBehavior });
   };
 
   const prefill = (prompt: string) => {
@@ -169,64 +176,13 @@ export function ChatView() {
     document.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus();
   };
 
-  // ── Composer hand-off ────────────────────────────────────────────────
-  // The composer lives in a different container in each state (centred in the
-  // welcome, docked at the bottom in a chat), so React unmounts one and mounts
-  // the other and it used to teleport. FLIP: measure where it was, where it
-  // landed, and animate the difference away.
+  const connecting = useChat((s) => s.connecting);
   const isEmpty = messages.length === 0;
-  const lastComposerRect = useRef<DOMRect | null>(null);
-  const lastEmpty = useRef<boolean | null>(null);
-
-  useLayoutEffect(() => {
-    const el = document.querySelector<HTMLElement>(".composer");
-    if (!el) return;
-
-    const next = el.getBoundingClientRect();
-    const previous = lastComposerRect.current;
-    lastComposerRect.current = next;
-
-    // Only when the state actually flipped. Running on every render meant a
-    // stale rect could animate an element that had not moved.
-    const flipped = lastEmpty.current !== null && lastEmpty.current !== isEmpty;
-    lastEmpty.current = isEmpty;
-    if (!flipped || !previous) return;
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-
-    const dx = previous.left - next.left;
-    const dy = previous.top - next.top;
-    const scale = previous.width / Math.max(1, next.width);
-    if (Math.abs(dy) < 2 && Math.abs(dx) < 2 && Math.abs(scale - 1) < 0.01) return;
-
-    // Put it back where it came from *before* the browser paints, then release.
-    // Animating with the Web Animations API instead let one frame paint at the
-    // destination first — the composer appeared to jump to the corner and then
-    // slide into place.
-    el.style.transformOrigin = "top left";
-    el.style.transform = `translate(${dx}px, ${dy}px) scale(${scale})`;
-    el.style.opacity = "0.55";
-
-    requestAnimationFrame(() => {
-      el.style.transition =
-        "transform 420ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease-out";
-      el.style.transform = "none";
-      el.style.opacity = "1";
-
-      const settle = () => {
-        el.style.transition = "";
-        el.style.transform = "";
-        el.style.opacity = "";
-        el.style.transformOrigin = "";
-        el.removeEventListener("transitionend", settle);
-      };
-      el.addEventListener("transitionend", settle);
-    });
-  }, [isEmpty]);
 
   if (isEmpty) {
     // Loading and ready share one structure — only the block above the composer
     // differs. Anything else makes the composer jump when the model finishes.
-    const loading = !booted || loadStatus === "loading";
+    const loading = !booted || loadStatus === "loading" || Boolean(connecting);
 
     return (
       <div className={loading ? "welcome is-loading" : "welcome"}>
@@ -258,7 +214,7 @@ export function ChatView() {
           )}
 
           <div className="welcome-composer">
-            <Composer />
+            <Composer emptyState hostRef={composerHostRef} />
           </div>
 
           {showSuggestions && (
@@ -284,7 +240,7 @@ export function ChatView() {
               <button
                 key={item.id}
                 className="recent-row"
-                onClick={() => void openSession(item.id)}
+                onClick={() => openSession(item.id)}
                 title={item.summary}
               >
                 <span className="recent-name">{item.title}</span>
@@ -376,9 +332,9 @@ export function ChatView() {
             </div>
           </div>
         )}
-        {messages.map((message) => (
-          <MessageBubble key={message.id} message={message} flash={flashId === message.id} />
-        ))}
+        <Suspense fallback={<div className="transcript-loading" aria-label="Loading conversation" />}>
+          <Transcript messages={messages} flashId={flashId} />
+        </Suspense>
       </div>
 
       {awayFromBottom && (

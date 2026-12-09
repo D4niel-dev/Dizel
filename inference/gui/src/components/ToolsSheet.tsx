@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 
+import { usePresence } from "../hooks/usePresence";
 import { setTools, toolsState } from "../services/api";
 import type { ToolState } from "../services/api";
 import { useChat } from "../store/chatStore";
@@ -16,6 +17,7 @@ export function ToolsSheet() {
   const close = useChat((s) => s.closeTools);
   const [state, setState] = useState<ToolState | null>(null);
   const [busy, setBusy] = useState(false);
+  const presence = usePresence<HTMLDivElement>(open, { enterMs: 260, exitMs: 190 });
 
   useEffect(() => {
     if (!open) return;
@@ -30,7 +32,7 @@ export function ToolsSheet() {
     };
   }, [open]);
 
-  if (!open) return null;
+  if (!presence.mounted) return null;
 
   const toggle = async () => {
     if (busy) return;
@@ -45,7 +47,13 @@ export function ToolsSheet() {
   };
 
   return (
-    <div className="debug-panel tools-sheet" role="dialog" aria-label="Tools">
+    <div
+      {...presence.presenceProps}
+      ref={presence.ref}
+      className="debug-panel tools-sheet"
+      role="dialog"
+      aria-label="Tools"
+    >
       <div className="debug-panel-head">
         <span className="debug-dot" />
         <span className="debug-panel-title">Tools</span>

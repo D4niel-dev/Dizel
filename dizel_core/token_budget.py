@@ -142,6 +142,52 @@ def verbosity_clause(value: str) -> str:
     return VERBOSITY_CLAUSES.get(key, "")
 
 
+# What a provider will emit in one reply, and how much of its window we are
+# willing to spend doing it. Dizel's own budgets are sized for a 2k window; a
+# 128k provider model handed the same number stops mid-sentence, which is
+# exactly what "the reply was cut off" looked like.
+PROVIDER_OUTPUT_CAPS = {
+    "openai": 16384,
+    "azure": 16384,
+    "anthropic": 8192,
+    "google": 8192,
+    "groq": 8192,
+    "mistral": 8192,
+    "xai": 8192,
+    "cohere": 4096,
+    "ai21": 4096,
+    "ollama": 32768,
+    "custom": 8192,
+    "local": 4096,
+}
+
+# A quarter of the window: room for a long answer without eating the context
+# the next turn needs.
+AUTO_OUTPUT_SHARE = 0.25
+AUTO_OUTPUT_MIN = 512
+
+
+def adaptive_output_budget(
+    window: int, slug: str = "", prompt_tokens: int = 0
+) -> int:
+    """Reply budget sized to the model in hand, not to Dizel's 2k window.
+
+    A quarter of the window, floored at 512 and capped by what the provider
+    actually emits, then trimmed so prompt + reply still fit inside the window.
+    """
+    slug = (slug or "local").lower()
+    cap = PROVIDER_OUTPUT_CAPS.get(slug, 8192)
+    window = int(window or 0)
+    if window <= 0:
+        return min(AUTO_OUTPUT_MIN, cap)
+    budget = int(window * AUTO_OUTPUT_SHARE)
+    budget = max(AUTO_OUTPUT_MIN, min(budget, cap))
+    if prompt_tokens > 0:
+        room = int((window - prompt_tokens) * 0.9)
+        budget = min(budget, max(256, room))
+    return max(256, budget)
+
+
 def allocate_token_budget(
     task_type: TaskType,
     input_token_count: int,
@@ -406,6 +452,41 @@ _THINKING_EFFORT_CLAUSES = {
         "sections."
     ),
 }
+
+
+# The clauses above ask for `<think>` tags, which is how Dizel's own checkpoints
+# separate reasoning from the answer. A provider model with a native reasoning
+# channel already streams its thinking separately; asking for tags there makes
+# it print them into the reply. Same effort, no markup.
+_NATIVE_THINKING_CLAUSES = {
+    "low": (
+        "Mode: Thinking (low) — reason briefly before answering; skip extended "
+        "analysis."
+    ),
+    "medium": (
+        "Mode: Thinking — reason before answering: check assumptions and edge "
+        "cases, then give a clean answer."
+    ),
+    "high": (
+        "Mode: Thinking (high) — compare approaches and check edge cases before "
+        "answering; then answer cleanly."
+    ),
+    "xhigh": (
+        "Mode: Thinking (x-high) — decompose the problem, weigh alternatives and "
+        "check failure modes; then answer in a clear structure."
+    ),
+    "deep": (
+        "Mode: Thinking (deep) — decompose, test assumptions, compare "
+        "alternatives and check failure modes; answer in sections."
+    ),
+}
+
+
+def native_thinking_clause(effort: str = "medium") -> str:
+    """The Thinking clause for a model that reasons without `<think>` tags."""
+    return _NATIVE_THINKING_CLAUSES.get(
+        normalize_thinking_effort(effort), _NATIVE_THINKING_CLAUSES["medium"]
+    )
 
 
 def normalize_thinking_effort(value: str) -> str:

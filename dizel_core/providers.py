@@ -23,7 +23,7 @@ import json
 import re
 import threading
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, Iterator, List, Optional
+from typing import Any, Dict, Iterable, Iterator, List, Literal, Optional
 
 import requests
 
@@ -63,6 +63,58 @@ def model_supports_vision(provider: str, model: str) -> bool:
     return bool(_VISION_MODEL.search(name))
 
 
+def probe_model(provider: Any, model: str) -> Optional[dict]:
+    """Capabilities, parameter count and window, in one provider round trip.
+
+    Returns None when the provider cannot describe the model (no such endpoint,
+    daemon down, an old Ollama without `capabilities`). None is not "no": the
+    caller keeps its fallbacks rather than claiming the model is plain.
+    """
+    if provider is None or not model:
+        return None
+    from . import model_windows
+
+    details = getattr(provider, "model_details", None)
+    if details is None:
+        return None
+    try:
+        payload = details(model)
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+
+    capabilities = payload.get("capabilities")
+    caps = (
+        [str(item).lower() for item in capabilities]
+        if isinstance(capabilities, list)
+        else []
+    )
+    info = payload.get("details") if isinstance(payload.get("details"), dict) else {}
+    params = str(info.get("parameter_size") or "").strip()
+
+    window = 0
+    model_info = payload.get("model_info")
+    if isinstance(model_info, dict):
+        for key, value in model_info.items():
+            if key.endswith(".context_length"):
+                window = model_windows.sane(value) or 0
+                break
+    if not window:
+        for line in str(payload.get("parameters") or "").splitlines():
+            bits = line.split()
+            if len(bits) >= 2 and bits[0] == "num_ctx":
+                window = model_windows.sane(bits[1]) or 0
+
+    return {
+        "capabilities": caps,
+        "params": params,
+        "context": window,
+        "vision": "vision" in caps if caps else None,
+        "thinking": "thinking" in caps if caps else None,
+    }
+
+
 def probe_vision(provider: Any, model: str) -> Optional[bool]:
     """Ask a provider whether a model accepts images.
 
@@ -70,27 +122,34 @@ def probe_vision(provider: Any, model: str) -> Optional[bool]:
     say (no such endpoint, daemon down, old Ollama without `capabilities`). None
     is not "no" — callers fall back to the name heuristic instead.
     """
-    if provider is None or not model:
+    meta = probe_model(provider, model)
+    if meta is None:
         return None
-    show = getattr(provider, "show_model", None)
-    if show is None:
-        return None
-    try:
-        capabilities = show(model)
-    except Exception:
-        return None
-    if not isinstance(capabilities, (list, tuple)):
-        return None
-    return "vision" in [str(item).lower() for item in capabilities]
+    return meta.get("vision")
+
+
+VisionState = Literal["probing", "confirmed", "heuristic", "unsupported"]
+
+
+def resolve_vision_state(
+    provider_slug: str,
+    model: str,
+    cached: Optional[bool] = None,
+    probing: bool = False,
+) -> tuple[bool, VisionState]:
+    heuristic = model_supports_vision(provider_slug, model)
+    if cached is not None:
+        return bool(cached), "confirmed"
+    if probing:
+        return heuristic, "probing"
+    return heuristic, "heuristic"
 
 
 def resolve_vision(
     provider_slug: str, model: str, cached: Optional[bool] = None
 ) -> bool:
     """The provider's answer when there is one, otherwise the name heuristic."""
-    if cached is not None:
-        return bool(cached)
-    return model_supports_vision(provider_slug, model)
+    return resolve_vision_state(provider_slug, model, cached)[0]
 
 
 def split_data_url(value: str) -> Optional[tuple[str, str]]:
@@ -112,6 +171,9 @@ class ProviderError(RuntimeError):
 class ModelInfo:
     id: str
     name: str
+    # What the provider says this model can hold. 0 means "not reported" and
+    # the caller falls back to a known-model table or the provider default.
+    context_length: int = 0
 
 
 def _explain(exc: Exception, where: str) -> ProviderError:
@@ -163,28 +225,43 @@ class BaseProvider:
         except Exception:
             pass
 
-    def show_model(self, model: str) -> Optional[List[str]]:
-        """The model's `capabilities` from /api/show, or None if it cannot say.
+    def model_details(self, model: str) -> Optional[dict]:
+        """The `/api/show` payload for a model, cached per instance.
 
-        Ollama reports ["completion", "vision"] for multimodal models. This is the
-        authoritative answer; the name regex is only a fallback.
+        Everything the daemon knows about a model lives here: capabilities
+        (vision, thinking, tools), `details.parameter_size`, and the trained
+        context length. One request serves all three.
         """
+        if not model:
+            return None
+        if model in self._show_cache:
+            return self._show_cache[model]
+        payload: Optional[dict] = None
         try:
             response = self._session.post(
                 f"{self.base}/api/show",
                 json={"model": model},
                 timeout=SHOW_TIMEOUT,
             )
+            if response.status_code == 200:
+                data = response.json()
+                # A proxy or a captive portal can answer 200 with a list or a
+                # bare string.
+                if isinstance(data, dict):
+                    payload = data
         except Exception:
-            return None
-        if response.status_code != 200:
-            return None
-        try:
-            data = response.json()
-        except Exception:
-            return None
-        # A proxy or a captive portal can answer 200 with a list or a bare string.
-        if not isinstance(data, dict):
+            payload = None
+        self._show_cache[model] = payload
+        return payload
+
+    def show_model(self, model: str) -> Optional[List[str]]:
+        """The model's `capabilities` from /api/show, or None if it cannot say.
+
+        Ollama reports ["completion", "vision"] for multimodal models. This is the
+        authoritative answer; the name regex is only a fallback.
+        """
+        data = self.model_details(model)
+        if not data:
             return None
         capabilities = data.get("capabilities")
         return capabilities if isinstance(capabilities, list) else None
@@ -246,6 +323,9 @@ class OllamaProvider(BaseProvider):
         # 502. That looked exactly like "Ollama is not running".
         self._session = requests.Session()
         self._session.trust_env = False
+        # /api/show is one round trip per model and every surface asks for it
+        # (window, capabilities, parameter count). Cache the answer.
+        self._show_cache: Dict[str, Optional[dict]] = {}
 
     def list_models(self, key: str = "") -> List[ModelInfo]:
         try:
@@ -264,12 +344,52 @@ class OllamaProvider(BaseProvider):
         except ValueError as exc:
             raise ProviderError(f"{self.base} did not return JSON.") from exc
 
+        from . import model_windows
+
         models = []
         for entry in payload.get("models", []):
             name = entry.get("name") or entry.get("model") or ""
-            if name:
-                models.append(ModelInfo(id=name, name=name))
+            if not name:
+                continue
+            models.append(
+                ModelInfo(
+                    id=name,
+                    name=name,
+                    context_length=self.model_context(name) or 0,
+                )
+            )
         return models
+
+    def model_context(self, model: str) -> int:
+        """The window this model was trained for, from `/api/show`.
+
+        Ollama runs a model with whatever `num_ctx` the request asks for, so the
+        trained length is the ceiling Dizel can request — not a guarantee the
+        daemon is using it. `stream_events` sends it explicitly for that reason.
+        """
+        from . import model_windows
+
+        cached = model_windows.get("ollama", model)
+        if cached:
+            return cached
+        payload = self.model_details(model)
+        if not payload:
+            return 0
+        info = payload.get("model_info") or {}
+        window = 0
+        for key, value in info.items():
+            if key.endswith(".context_length"):
+                window = model_windows.sane(value) or 0
+                break
+        if not window:
+            # Some builds only report it in the parameter block.
+            for line in str(payload.get("parameters") or "").splitlines():
+                bits = line.split()
+                if len(bits) >= 2 and bits[0] == "num_ctx":
+                    window = model_windows.sane(bits[1]) or 0
+        if window:
+            model_windows.remember("ollama", model, window)
+        return window
 
     def stream_events(
         self,
@@ -278,6 +398,7 @@ class OllamaProvider(BaseProvider):
         key: str = "",
         temperature: float = 0.8,
         max_tokens: int = 512,
+        think: Optional[bool] = None,
         **_: Any,
     ) -> Iterator[tuple[str, str]]:
         if not model:
@@ -297,12 +418,28 @@ class OllamaProvider(BaseProvider):
                 item["images"] = images
             chat_messages.append(item)
 
+        # Ollama defaults to a small num_ctx regardless of what the model was
+        # trained for, so a 131k model silently truncates at ~4k. Ask for the
+        # window Dizel is reporting, which keeps the meter and the daemon honest
+        # with each other.
+        from . import provider_limits
+
+        window = provider_limits.resolve("ollama", model=model)
         body = {
             "model": model,
             "messages": chat_messages,
             "stream": True,
-            "options": {"temperature": temperature, "num_predict": max_tokens},
+            "options": {
+                "temperature": temperature,
+                "num_predict": max_tokens,
+                "num_ctx": int(window),
+            },
         }
+        # Reasoning models spend num_predict on thinking before writing a single
+        # visible token, so a small budget returns an empty reply. Dizel discards
+        # reasoning anyway, so the caller decides; None leaves the model default.
+        if think is not None:
+            body["think"] = bool(think)
         try:
             response = self._session.post(
                 f"{self.base}/api/chat", json=body, stream=True, timeout=STREAM_TIMEOUT
@@ -350,11 +487,46 @@ class OllamaProvider(BaseProvider):
 
         # A reasoning model spends num_predict on thinking before it writes a
         # single visible token. Silence here looks like a broken provider.
-        if emitted == 0 and not saw_thinking:
+        if emitted == 0 and saw_thinking:
+            raise ProviderError(
+                f"'{model}' spent the whole reply on reasoning and produced no answer. "
+                "Raise max tokens, or turn off thinking for this model."
+            )
+        if emitted == 0:
             raise ProviderError(f"'{model}' returned nothing.")
 
 
 # ── OpenAI-compatible ─────────────────────────────────────────────────────
+def _context_from_entry(entry: Dict[str, Any]) -> int:
+    """Read a context window out of a `/models` row, whatever it calls it.
+
+    OpenRouter says `context_length`, vLLM says `max_model_len`, Gemini's compat
+    layer says `input_token_limit`, and a few gateways nest it under `meta`.
+    """
+    from . import model_windows
+
+    candidates: List[Any] = []
+    for key in (
+        "context_length",
+        "context_window",
+        "max_context_length",
+        "max_model_len",
+        "input_token_limit",
+        "max_input_tokens",
+    ):
+        candidates.append(entry.get(key))
+    for nested in ("meta", "top_provider", "limits"):
+        block = entry.get(nested)
+        if isinstance(block, dict):
+            for key in ("context_length", "context_window", "max_input_tokens"):
+                candidates.append(block.get(key))
+    for value in candidates:
+        number = model_windows.sane(value)
+        if number:
+            return number
+    return 0
+
+
 class OpenAICompatibleProvider(BaseProvider):
     """`/chat/completions` with SSE — the shape most vendors now ship."""
 
@@ -395,8 +567,15 @@ class OpenAICompatibleProvider(BaseProvider):
         models = []
         for entry in payload.get("data", payload.get("models", [])):
             identifier = entry.get("id") or entry.get("name") or ""
-            if identifier:
-                models.append(ModelInfo(id=identifier, name=entry.get("name") or identifier))
+            if not identifier:
+                continue
+            models.append(
+                ModelInfo(
+                    id=identifier,
+                    name=entry.get("name") or identifier,
+                    context_length=_context_from_entry(entry),
+                )
+            )
         return models
 
     def stream_events(
@@ -484,6 +663,56 @@ class OpenAICompatibleProvider(BaseProvider):
 
 
 # ── Anthropic ─────────────────────────────────────────────────────────────
+class GeminiProvider(OpenAICompatibleProvider):
+    """Gemini over its native catalogue, OpenAI shape for the chat call.
+
+    The compat `/models` endpoint returns ids only, so the context window had
+    to be guessed. `/v1beta/models` reports `inputTokenLimit` per model, which
+    is what the meter should use.
+    """
+
+    NATIVE = "https://generativelanguage.googleapis.com/v1beta"
+
+    def list_models(self, key: str = "") -> List[ModelInfo]:
+        if not key:
+            raise ProviderError("Google needs an API key.")
+        try:
+            response = requests.get(
+                f"{self.NATIVE}/models",
+                params={"key": key, "pageSize": 200},
+                timeout=DEFAULT_TIMEOUT,
+            )
+        except Exception as exc:
+            # A key that only works on the compat endpoint still lists models.
+            return super().list_models(key=key)
+
+        if response.status_code != 200:
+            return super().list_models(key=key)
+
+        try:
+            payload = response.json()
+        except ValueError:
+            return super().list_models(key=key)
+
+        models: List[ModelInfo] = []
+        for entry in payload.get("models", []):
+            name = str(entry.get("name") or "").split("/")[-1]
+            if not name:
+                continue
+            methods = entry.get("supportedGenerationMethods") or []
+            if methods and "generateContent" not in methods:
+                continue
+            models.append(
+                ModelInfo(
+                    id=name,
+                    name=entry.get("displayName") or name,
+                    context_length=_context_from_entry(entry)
+                    or _context_from_entry({"input_token_limit": entry.get("inputTokenLimit")}),
+                )
+            )
+        return models or super().list_models(key=key)
+
+
 class AnthropicProvider(BaseProvider):
     label = "Anthropic"
 
@@ -642,6 +871,9 @@ def get_provider(slug: str, **kwargs: Any) -> BaseProvider:
 
     if slug == "anthropic":
         return AnthropicProvider()
+
+    if slug == "google":
+        return GeminiProvider(*_OPENAI_COMPATIBLE["google"])
 
     if slug == "custom":
         url = (kwargs.get("custom_url") or "").strip()

@@ -10,6 +10,7 @@ load progress.
 """
 
 import asyncio
+import inspect
 import itertools
 import json
 import os
@@ -135,6 +136,67 @@ class ChatService:
         }
 
     @classmethod
+    def compact_context(cls, session_id: Optional[str]) -> Dict[str, Any]:
+        """Summarise a saved session on demand.
+
+        The workbench's Compact button is an explicit request, so it must not
+        wait for the next prompt to hit the automatic 84% gate. The current
+        session is compacted in place so its in-memory history stays in sync;
+        another session is edited on disk without disturbing the live one.
+        """
+        if not session_id:
+            raise HTTPException(status_code=400, detail="Open a session first.")
+
+        data = history_manager.load_session(session_id)
+        if not data:
+            raise HTTPException(status_code=404, detail="That session is no longer on disk.")
+
+        messages: List[Dict[str, Any]] = data.get("messages", []) or []
+        if len(messages) <= 4:
+            return {
+                "ok": False,
+                "reason": "This session is already short enough to compact.",
+                "usage": cls.context_usage(session_id),
+            }
+
+        manager = cls.get_manager()
+        if getattr(manager, "is_generating", False):
+            raise HTTPException(status_code=409, detail="Stop the reply before compacting context.")
+
+        if getattr(manager, "session_id", None) == session_id:
+            summary = manager.compact_context()
+            compacted = manager.get_history()
+        else:
+            from dizel_core.context_trimmer import summarize_old_context
+
+            summary = summarize_old_context(messages, max_messages=4)
+            note = (
+                f"[Compaction: {summary}]"
+                if summary
+                else "[Earlier conversation was compacted.]"
+            )
+            compacted = [{"role": "system", "content": note}] + messages[-4:]
+
+        history_manager.save_session(
+            compacted,
+            session_id=session_id,
+            title=data.get("title") or None,
+        )
+
+        usage = get_usage_manager()
+        try:
+            usage.activate(manager.active_provider_slug, int(manager.effective_ctx_len))
+        except Exception:
+            pass
+        usage.run_compaction()
+
+        return {
+            "ok": True,
+            "summary": summary,
+            "usage": cls.context_usage(session_id),
+        }
+
+    @classmethod
     def start_load(cls, checkpoint_path: str, device: Optional[str] = None) -> Dict[str, Any]:
         """Kick off a background model load and return immediately."""
         with cls._load_lock:
@@ -148,6 +210,22 @@ class ChatService:
             }
 
         manager = cls.get_manager()
+
+        # Loading a checkpoint means the local model answers from now on.
+        # `load_model` used to leave api_router on the previous provider, so a
+        # caller that did not also switch providers (the picker did, the
+        # settings field did not) loaded local weights while Ollama kept
+        # answering — the model chip said Ollama with a local file selected.
+        if manager.active_provider_slug != "local":
+            from dizel_core.config_manager import ConfigManager
+
+            config = ConfigManager.load()
+            router = config.setdefault("api_router", {})
+            router["provider"] = "local"
+            router["model"] = ""
+            ConfigManager.save(config)
+            manager.reload_provider()
+            manager = cls.get_manager()
 
         def _progress(msg: str) -> None:
             with cls._load_lock:
@@ -171,12 +249,32 @@ class ChatService:
 
     @classmethod
     def load_status(cls) -> Dict[str, Any]:
+        manager = cls.get_manager()
+        if manager.active_provider_slug != "local":
+            # A provider has no local checkpoint. The last local load's stage is
+            # stale here, and painting "Building the Dizel model" over an API
+            # provider is exactly the confusion this guards against.
+            return {
+                "status": "ready" if manager.is_ready else "idle",
+                "message": "",
+                "error": "",
+                "checkpoint": "",
+                "display_name": "",
+                "is_ready": manager.is_ready,
+            }
         with cls._load_lock:
             state = dict(cls._load_state)
         state["is_ready"] = cls.get_manager().is_ready
         checkpoint = state.get("checkpoint", "")
+        # The loaded model's label follows the same naming setting as the
+        # picker, or the chip and the list would disagree about the same file.
+        from dizel_core.config_manager import ConfigManager
+
+        detailed = bool(
+            ConfigManager.load().get("model_labels", {}).get("show_details", False)
+        )
         state["display_name"] = (
-            model_display_name(checkpoint) if checkpoint else ""
+            model_display_name(checkpoint, detailed) if checkpoint else ""
         )
         return state
 
@@ -238,17 +336,25 @@ class ChatService:
 
     @classmethod
     def get_status(cls) -> Dict[str, Any]:
+        from dizel_core.token_budget import adaptive_output_budget
+
         manager = cls.get_manager()
+        info = dict(manager.model_info or {})
         return {
             "is_ready": manager.is_ready,
             "is_generating": manager.is_generating,
             "provider": manager.active_provider_slug,
             "api_model": manager.active_api_model,
             "model_info": {
-                **(manager.model_info or {}),
+                **info,
                 "ctx_len": manager.effective_ctx_len,
-                # True when no model reported its window (providers don't).
-                "ctx_assumed": not (manager.model_info or {}).get("ctx_len"),
+                "ctx_assumed": not info.get("ctx_len"),
+                # What "auto" means for this model, so Settings can show it
+                # instead of asking the reader to guess a number.
+                "auto_output_tokens": adaptive_output_budget(
+                    int(manager.effective_ctx_len or 0),
+                    manager.active_provider_slug,
+                ),
             },
             "load": cls.load_status(),
         }
@@ -257,19 +363,59 @@ class ChatService:
 
     @classmethod
     def stop(cls) -> Dict[str, Any]:
+        from api.services.subagent_service import SubagentService
+
         manager = cls.get_manager()
         manager.stop_generation()
+        SubagentService.stop_all()
+        try:
+            from dizel_core import terminal
+
+            terminal.stop_agent_runs()
+        except Exception:
+            pass
         cls.cancel_tool_approvals()
         return {"status": "stopping", "was_generating": manager.is_generating}
 
     @classmethod
-    def _request_tool_approval(cls, change, emit, tool_id: int = 0, session_id: str = "") -> bool:
+    def _request_tool_approval(
+        cls,
+        change,
+        emit,
+        tool_id: int = 0,
+        session_id: str = "",
+        full_access: bool = False,
+        auto_approve_writes: bool = False,
+    ) -> bool:
         """Emit a diff and block the tool thread until the GUI answers."""
         from dizel_core import tool_trust
-        from dizel_core.tools import PlanChange, _project_root
+        from dizel_core.tools import CommandChange, PlanChange, _project_root
 
         if isinstance(change, PlanChange):
             return cls._request_plan_approval(change, emit)
+        if isinstance(change, CommandChange):
+            return cls._request_command_approval(
+                change, emit, tool_id=tool_id, full_access=full_access
+            )
+
+        # An Agent task can pre-approve its own writes without leaving a
+        # standing grant on the chat session. The synthetic key keeps the
+        # root-bound and never-auto-delete rules in one shared policy.
+        run_key = session_id or "__agent_run__"
+        if auto_approve_writes and tool_trust.should_auto_approve(
+            change,
+            run_key,
+            session_grants={run_key},
+            persistent=False,
+            root=_project_root(),
+        ):
+            emit(
+                {
+                    "type": "notice",
+                    "text": f"Auto-approved {change.tool} {change.path} (task)",
+                }
+            )
+            return True
 
         persistent = tool_trust.persistent_enabled()
         if tool_trust.should_auto_approve(
@@ -320,6 +466,59 @@ class ChatService:
             if not signalled or not entry.get("claimed"):
                 # Timed out (or woke without a claimed decision): deny, and
                 # claim it so a late resolve cannot flip the outcome.
+                entry["claimed"] = True
+                entry["approved"] = False
+            return bool(entry.get("approved"))
+
+    @classmethod
+    def _request_command_approval(
+        cls, change, emit, tool_id: int = 0, full_access: bool = False
+    ) -> bool:
+        """Emit a command and block until the GUI approves this exact run.
+
+        Full access is an explicit, per-task choice. It skips the prompt for
+        this run only, never as a standing grant for the session or the app.
+        """
+        if full_access:
+            emit(
+                {
+                    "type": "notice",
+                    "text": f"Full access: {change.command[:100]}",
+                }
+            )
+            return True
+
+        approval_id = uuid.uuid4().hex
+        waiting = threading.Event()
+        entry = {
+            "event": waiting,
+            "approved": False,
+            "kind": "command",
+            "claimed": False,
+        }
+        with cls._approval_lock:
+            cls._approvals[approval_id] = entry
+
+        emit(
+            {
+                "type": "command",
+                "id": approval_id,
+                "tool_id": tool_id,
+                "tool": change.tool,
+                "command": change.command,
+                "cwd": change.cwd,
+                "shell": change.shell,
+                "timeout": change.timeout,
+                "session_id": getattr(change, "session_id", ""),
+                "source": getattr(change, "source", "agent"),
+                "task_id": getattr(change, "task_id", ""),
+            }
+        )
+
+        signalled = waiting.wait(300)
+        with cls._approval_lock:
+            entry = cls._approvals.pop(approval_id, entry)
+            if not signalled or not entry.get("claimed"):
                 entry["claimed"] = True
                 entry["approved"] = False
             return bool(entry.get("approved"))
@@ -411,6 +610,14 @@ class ChatService:
         }
 
     @classmethod
+    def grant_session_trust(cls, session_id: str) -> Dict[str, Any]:
+        """Grant write trust for one live session, never for the whole app."""
+        from dizel_core import tool_trust
+
+        tool_trust.record_session_grant(cls._trusted_sessions, session_id)
+        return cls.trust_state(session_id)
+
+    @classmethod
     def revoke_session_trust(cls, session_id: str) -> None:
         with cls._approval_lock:
             cls._trusted_sessions.discard(session_id)
@@ -429,6 +636,11 @@ class ChatService:
         continuation: bool = False,
         display: Optional[Dict[str, Any]] = None,
         verbosity: Optional[str] = None,
+        full_access: bool = False,
+        auto_approve_writes: bool = False,
+        agent_task_id: Optional[str] = None,
+        workspace: Optional[str] = None,
+        system_addendum: Optional[str] = None,
     ) -> AsyncGenerator[Dict[str, str], None]:
         """Stream one assistant turn as SSE events.
 
@@ -524,10 +736,40 @@ class ChatService:
             except Exception as exc:
                 print(f"[dizel-api] usage record failed: {exc}", flush=True)
 
-            _put({"type": "done", "text": full_text, "session_id": session_id})
+            from dizel_core import tools as tool_registry
+
+            _put(
+                {
+                    "type": "done",
+                    # The bubble is replaced with this text, so tool syntax has
+                    # to be gone here as well as in the token stream.
+                    "text": (
+                        tool_registry.strip_tool_calls(full_text)
+                        if tool_registry.is_enabled()
+                        else full_text
+                    ),
+                    "session_id": session_id,
+                }
+            )
 
         def on_error(message: str) -> None:
-            _put({"type": "error", "message": message})
+            # A failed turn is still a turn the user wrote. Saving only on
+            # `done` meant an errored Agent run left no session behind at all.
+            try:
+                from api.services.session_service import SessionService
+
+                SessionService.create_or_update_session(
+                    manager.get_history(), session_id=session_id
+                )
+            except Exception as exc:
+                print(f"[dizel-api] session save failed: {exc}", flush=True)
+            _put(
+                {
+                    "type": "error",
+                    "message": message,
+                    "session_id": session_id or "",
+                }
+            )
 
         # ── Usage window gate ────────────────────────────────────────────
         # Ported from the v1.0.2 GUI: compact at the threshold, allow five per
@@ -572,15 +814,26 @@ class ChatService:
             except Exception as exc:
                 print(f"[dizel-api] compaction failed: {exc}", flush=True)
 
-        from dizel_core import tools as tool_registry
+        from dizel_core import agent_store, tools as tool_registry
+
+        parent_task = agent_store.get_task(agent_task_id) if agent_task_id else None
+        parent_task_id = str(parent_task.get("id") if parent_task else "")[:80]
+        run_workspace = str(
+            workspace or (parent_task or {}).get("workspace") or tool_registry.project_root()
+        )
+        autonomy = str((parent_task or {}).get("autonomy") or "ask")
+        if full_access:
+            autonomy = "full"
+        elif auto_approve_writes and autonomy == "ask":
+            autonomy = "auto"
 
         tool_keys = itertools.count(1)
-        tool_context = threading.local()
+        tool_key_context = threading.local()
 
         def on_tool_start(call: Dict[str, Any]) -> None:
             key = next(tool_keys)
             call["_gui_key"] = key
-            tool_context.key = key
+            tool_key_context.key = key
             _put(
                 {
                     "type": "tool",
@@ -589,6 +842,34 @@ class ChatService:
                     "name": str(call.get("name") or "?"),
                     "detail": tool_registry.display_detail(call),
                 }
+            )
+
+        def child_approve(
+            change: object,
+            event_emit: Any,
+            tool_id: int,
+            child_session: str,
+        ) -> bool:
+            return cls._request_tool_approval(
+                change,
+                event_emit,
+                tool_id=tool_id,
+                session_id=child_session,
+                full_access=full_access,
+                auto_approve_writes=auto_approve_writes,
+            )
+
+        def delegate_to_subagent(args: Dict[str, Any]) -> str:
+            from api.services.subagent_service import SubagentService
+
+            return SubagentService.spawn(
+                args,
+                parent_manager=manager,
+                parent_task_id=parent_task_id,
+                workspace=run_workspace,
+                autonomy=autonomy,
+                emit=_put,
+                approve=child_approve,
             )
 
         def on_tool(call: Dict[str, Any], outcome: str) -> None:
@@ -639,7 +920,12 @@ class ChatService:
                 "on_tool": on_tool,
                 "on_tool_start": on_tool_start,
                 "approve_tool": lambda change: cls._request_tool_approval(
-                    change, _put, getattr(tool_context, "key", 0), session_id or ""
+                    change,
+                    _put,
+                    getattr(tool_key_context, "key", 0),
+                    session_id or "",
+                    full_access,
+                    auto_approve_writes,
                 ),
                 "on_thinking": on_thinking,
                 "continuation": continuation,
@@ -647,6 +933,29 @@ class ChatService:
             }
             if verbosity in _VERBOSITIES:
                 send_kwargs["verbosity"] = verbosity
+            # Keep the old/fake managers (and transports without these hooks) on
+            # their original call path; only the real ChatManager gets sub-agent
+            # orchestration.
+            try:
+                parameters = inspect.signature(manager.send_with_tools).parameters
+                can_delegate = "delegate" in parameters
+            except (TypeError, ValueError):
+                parameters = {}
+                can_delegate = False
+            if can_delegate:
+                send_kwargs["delegate"] = delegate_to_subagent
+                send_kwargs["allow_command"] = True
+                send_kwargs["tool_context"] = {
+                    "task_id": parent_task_id,
+                    "workspace": run_workspace,
+                }
+            if "system_addendum" in parameters and (system_addendum or "").strip():
+                send_kwargs["system_addendum"] = system_addendum.strip()
+            # Ordinary Chat keeps the short three-round budget. An Agent task
+            # is allowed to explore, make a change, test it, and fix it without
+            # hitting a scripted early stop.
+            if parent_task_id and "max_rounds" in parameters:
+                send_kwargs["max_rounds"] = 12
             try:
                 manager.send_with_tools(**send_kwargs)
             except Exception as exc:
@@ -697,6 +1006,15 @@ class ChatService:
             # slot claimed; otherwise the next prompt (or new chat) is refused
             # with "already being generated" until the provider finishes.
             if not terminal:
+                from api.services.subagent_service import SubagentService
+
+                SubagentService.stop_all()
+                try:
+                    from dizel_core import terminal
+
+                    terminal.stop_agent_runs()
+                except Exception:
+                    pass
                 cls.cancel_tool_approvals()
                 if manager.is_generating:
                     manager.stop_generation()

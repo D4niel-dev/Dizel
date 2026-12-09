@@ -1,100 +1,128 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 
 import { ChatView } from "./components/ChatView";
+import { HeaderStatus } from "./components/HeaderStatus";
+import { AgentView } from "./components/agent/AgentView";
+import { ChatPreviewHost } from "./components/agent/AgentPreview";
 import { ArtifactsRail } from "./components/ArtifactsRail";
-import { PluginsDialog } from "./components/PluginsDialog";
 import { ToolsSheet } from "./components/ToolsSheet";
-import { CommandPalette } from "./components/CommandPalette";
-import { ReleaseNotesModal } from "./components/ReleaseNotesModal";
 import { Composer } from "./components/Composer";
 import { AttachmentPreview } from "./components/AttachmentPreview";
 import { exportName, transcriptToMarkdown } from "./lib/transcript";
 import { Icon } from "./components/Icon";
-import { ProfileDialog } from "./components/ProfileDialog";
 import { SecondarySidebar } from "./components/SecondarySidebar";
 import { Sidebar } from "./components/Sidebar";
-import { SettingsDialog } from "./components/SettingsDialog";
+import { SurfaceTabs } from "./components/SurfaceTabs";
+import { Overlay } from "./components/Overlay";
+import { SettingsSkeleton } from "./components/SettingsSkeleton";
 import { StatusBar } from "./components/StatusBar";
 import { DebugPanel, Toast } from "./components/DebugPanel";
-import { ToolApprovalDialog } from "./components/ToolApprovalDialog";
-import { PlanApprovalDialog } from "./components/PlanApprovalDialog";
 import { TitleBar } from "./components/TitleBar";
-import { useChat } from "./store/chatStore";
+import { useChat, applyTheme } from "./store/chatStore";
+import { useContextUsagePoll } from "./hooks/useContextUsagePoll";
+import { useAgent } from "./store/agentStore";
+import { requestPreview } from "./services/previewBus";
 import { useUpdates } from "./hooks/useUpdates";
+import { useFlip } from "./hooks/useFlip";
 import { contextUsage } from "./services/context";
-import { modelName, providerName } from "./services/model";
-import type { ChatStatus } from "./types";
+import type { ToolApproval } from "./types";
 
-function headerState(
-  status: ChatStatus | null,
-  booted: boolean,
-): { text: string; loading: boolean; failed: boolean } {
-  if (!booted) {
-    return { text: "Starting Dizel…", loading: true, failed: false };
-  }
-
-  const load = status?.load;
-  const provider = providerName(status);
-  const remote = Boolean(status?.provider && status.provider !== "local");
-
-  if (load?.status === "loading") {
-    return {
-      text: remote ? `${provider} · connecting…` : load.message || "Loading model…",
-      loading: true,
-      failed: false,
-    };
-  }
-  if (load?.status === "error") {
-    return {
-      text: remote ? `${provider} · connection failed` : "Model failed to load",
-      loading: false,
-      failed: true,
-    };
-  }
-  if (status?.is_ready) {
-    if (remote) {
-      const bits = [provider];
-      if (status.api_model) bits.push(status.api_model);
-      return { text: bits.join(" · "), loading: false, failed: false };
-    }
-    const info = status.model_info;
-    const bits = [modelName(status)];
-    if (info.params) bits.push(info.params);
-    if (info.d_model) {
-      bits.push(info.n_layers ? `d=${info.d_model} L=${info.n_layers}` : `d=${info.d_model}`);
-    }
-    if (info.device) bits.push(String(info.device).toUpperCase());
-    return { text: bits.join(" · "), loading: false, failed: false };
-  }
-  return {
-    text: remote ? `${provider} · no model selected` : "No model loaded",
-    loading: false,
-    failed: false,
-  };
-}
+const PluginsPanel = lazy(() =>
+  import("./components/PluginsDialog").then((module) => ({ default: module.PluginsDialog })),
+);
+const ReleaseNotesPanel = lazy(() =>
+  import("./components/ReleaseNotesModal").then((module) => ({ default: module.ReleaseNotesModal })),
+);
+const ToolApprovalPanel = lazy(() =>
+  import("./components/ToolApprovalDialog").then((module) => ({ default: module.ToolApprovalDialog })),
+);
+const CommandApprovalPanel = lazy(() =>
+  import("./components/CommandApprovalDialog").then((module) => ({
+    default: module.CommandApprovalDialog,
+  })),
+);
+const PlanApprovalPanel = lazy(() =>
+  import("./components/PlanApprovalDialog").then((module) => ({ default: module.PlanApprovalDialog })),
+);
+const CommandPalettePanel = lazy(() =>
+  import("./components/CommandPalette").then((module) => ({ default: module.CommandPalette })),
+);
+const ComparePanel = lazy(() =>
+  import("./components/CompareDialog").then((module) => ({ default: module.CompareDialog })),
+);
+const FeedbackPanel = lazy(() =>
+  import("./components/FeedbackDialog").then((module) => ({ default: module.FeedbackDialog })),
+);
+const SettingsPanel = lazy(() =>
+  import("./components/SettingsDialog").then((module) => ({ default: module.SettingsPanel })),
+);
+const ProfilePanel = lazy(() =>
+  import("./components/ProfileDialog").then((module) => ({ default: module.ProfilePanel })),
+);
 
 export default function App() {
+  // One poll for the context meter: the status bar and the composer's ring
+  // both read it, so it lives at the root rather than in either widget.
+  useContextUsagePoll();
   const boot = useChat((s) => s.boot);
   const bootError = useChat((s) => s.bootError);
   const error = useChat((s) => s.error);
   const dismissError = useChat((s) => s.dismissError);
   const status = useChat((s) => s.status);
   const streaming = useChat((s) => s.streaming);
+  const surface = useChat((s) => s.surface);
   const theme = useChat((s) => s.theme);
   const openSettings = useChat((s) => s.openSettings);
+  const settingsOpen = useChat((s) => s.settingsOpen);
+  const closeSettings = useChat((s) => s.closeSettings);
+  const profileOpen = useChat((s) => s.profileOpen);
+  const closeProfile = useChat((s) => s.closeProfile);
+  const pluginsOpen = useChat((s) => s.pluginsOpen);
+  const closePlugins = useChat((s) => s.closePlugins);
+  const releaseNotesOpen = useChat((s) => s.releaseNotesOpen);
+  const closeReleaseNotes = useChat((s) => s.closeReleaseNotes);
+  const paletteOpen = useChat((s) => s.paletteOpen);
+  const closePalette = useChat((s) => s.closePalette);
+  const approval = useChat((s) => s.approval);
+  const commandApproval = useChat((s) => s.commandApproval);
+  const planApproval = useChat((s) => s.planApproval);
   const statusBarOpen = useChat((s) => s.statusBarOpen);
-  const toggleStatusBar = useChat((s) => s.toggleStatusBar);
   const booted = useChat((s) => s.booted);
   const newChat = useChat((s) => s.newChat);
   const toggleSidebar = useChat((s) => s.toggleSidebar);
   const attachPaths = useChat((s) => s.attachPaths);
   const handoff = useChat((s) => s.handoff);
+
+  // A new conversation inherits the surface it was started from. Chat's new
+  // chat belongs to Chat; in Agent it resets the task and opens the Agent brief.
+  const startNew = useCallback(() => {
+    if (useChat.getState().surface === "agent") {
+      useAgent.getState().newTask();
+      return;
+    }
+    newChat();
+  }, [newChat]);
   const artifactsOpen = useChat((s) => s.artifactsOpen);
   const toggleArtifacts = useChat((s) => s.toggleArtifacts);
   const debug = useChat((s) => s.debug);
   const messages = useChat((s) => s.messages);
+  const compareOpen = useChat((s) => s.compareOpen);
+  const compare = useChat((s) => s.compare);
+  const closeCompare = useChat((s) => s.closeCompare);
+  const feedbackOpen = useChat((s) => s.feedbackOpen);
+  const feedback = useChat((s) => s.feedback);
+  const closeFeedback = useChat((s) => s.closeFeedback);
+  const saveFeedback = useChat((s) => s.saveFeedback);
+  const removeFeedback = useChat((s) => s.removeFeedback);
+  const setFeedbackDraft = useChat((s) => s.setFeedbackDraft);
   const updateState = useUpdates();
   const updateNotified = useRef("");
+  const approvalEscape = useRef<() => void>(() => undefined);
+  const commandEscape = useRef<() => void>(() => undefined);
+  const planEscape = useRef<() => void>(() => undefined);
+  const lastApproval = useRef<ToolApproval | null>(null);
+  if (approval) lastApproval.current = approval;
+  const shownApproval = approval ?? lastApproval.current;
 
   useEffect(() => {
     if (!updateState || updateState.status !== "downloaded" || !updateState.latestVersion) {
@@ -155,6 +183,30 @@ export default function App() {
     void boot();
   }, [boot]);
 
+  // Warm the Agent surface once the API is up so the first Chat → Agent switch
+  // can morph the real composer instead of a loading placeholder. Background
+  // init must not open the active task's chat while the reader is in Chat.
+  useEffect(() => {
+    if (!booted) return;
+    void useAgent.getState().init(true);
+  }, [booted]);
+
+  // Whatever happened to the poll loop, coming back to the window should show
+  // the truth rather than a stale "Loading…" left over from an earlier state.
+  useEffect(() => {
+    const refresh = () => {
+      if (document.visibilityState === "visible") {
+        void useChat.getState().refreshStatus();
+      }
+    };
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, []);
+
   // The model process can die at any moment — a bad checkpoint, an OOM, a tool
   // that took the interpreter with it. Without this the UI just stops answering.
   useEffect(() => {
@@ -166,9 +218,9 @@ export default function App() {
 
   // The tray's "New chat" entry talks to the renderer over IPC.
   useEffect(() => {
-    const off = window.dizel?.onNewChat?.(() => newChat());
+    const off = window.dizel?.onNewChat?.(() => startNew());
     return () => off?.();
-  }, [newChat]);
+  }, [startNew]);
 
   // A second launch — `dizel://session/<id>` or `--session=<id>` — hands the
   // running window a chat instead of opening a duplicate app.
@@ -212,7 +264,7 @@ export default function App() {
         }
       } else if (key === "n") {
         event.preventDefault();
-        newChat();
+        startNew();
       } else if (key === "k") {
         event.preventDefault();
         if (state.paletteOpen) state.closePalette();
@@ -228,18 +280,13 @@ export default function App() {
 
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [newChat, toggleSidebar, openSettings]);
+  }, [startNew, toggleSidebar, openSettings]);
 
   useEffect(() => {
-    if (theme !== "system") {
-      document.documentElement.dataset.theme = theme;
-      return;
-    }
+    applyTheme(theme);
+    if (theme !== "system") return;
     const media = window.matchMedia("(prefers-color-scheme: dark)");
-    const apply = () => {
-      document.documentElement.dataset.theme = media.matches ? "dark" : "light";
-    };
-    apply();
+    const apply = () => applyTheme(theme);
     media.addEventListener("change", apply);
     return () => media.removeEventListener("change", apply);
   }, [theme]);
@@ -287,78 +334,81 @@ export default function App() {
       updateState.status === "downloaded")
       ? updateState
       : null;
-  const header = headerState(status, booted);
   const modelLoading = status?.load?.status === "loading";
   // On an empty, ready chat the composer sits inside the welcome flow; once
   // there's a conversation it drops back to its dock at the bottom.
   // Any empty chat keeps the composer inside the welcome flow — including while
   // the model loads, so it doesn't jump between layouts during startup.
   const inlineComposer = messages.length === 0;
-  const pillClass = [
-    "status-pill",
-    header.loading ? "is-loading" : "",
-    header.failed ? "is-failed" : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
-
+  const composerFlip = useFlip<HTMLDivElement>(inlineComposer, {
+    durationMs: 420,
+    thresholdPx: 2,
+  });
   return (
     <div className="app">
       <TitleBar />
       <ToolsSheet />
-      <CommandPalette />
-      <ReleaseNotesModal />
 
-      <div className="app-body">
+      <div className="app-body" data-surface={surface}>
         <Sidebar />
         <SecondarySidebar />
 
         <main
           className={
-            streaming || holdingTail || messages.length === 0 ? "main is-glowing" : "main"
+            (streaming || holdingTail || messages.length === 0 ? "main is-glowing" : "main") +
+            (surface === "agent" ? " main-agent" : "")
           }
         >
+          <div className="ambient" aria-hidden="true" />
+          {surface === "agent" ? (
+            <AgentView />
+          ) : (
+          <>
           {/* The split starts here, not at ChatView: the file panel has to reach
               the top of the window, past the header and the load bar. */}
           <div className="chat-split">
             <div className="chat-col">
               <div className="chat-header">
-            <span className={pillClass} title={header.text}>
-              {header.loading && <span className="pill-spinner" />}
-              <span className="pill-text" key={header.text}>
-                {header.text}
-              </span>
-            </span>
+              <div className="chat-header-left">
+                <HeaderStatus />
 
-            {debug && (
-              <span className="debug-badge" title="Debug mode — type /help in the composer">
-                DEBUG
-              </span>
-            )}
+                {debug && (
+                  <span className="debug-badge" title="Debug mode — type /help in the composer">
+                    DEBUG
+                  </span>
+                )}
 
-            {updateBadge && (
-              <button
-                className={`update-badge is-${updateBadge.status}`}
-                onClick={() => openSettings("About")}
-                title={
-                  updateBadge.status === "downloaded"
-                    ? `Dizel ${updateBadge.latestVersion} is ready — open Settings to restart`
-                    : updateBadge.status === "downloading"
-                      ? `Downloading Dizel ${updateBadge.latestVersion} — ${updateBadge.progress}%`
-                      : `Dizel ${updateBadge.latestVersion} is available`
-                }
-                aria-label="Open update settings"
-              >
-                <Icon name="download" size={12} />
-                <span>
-                  {updateBadge.status === "downloaded"
-                    ? `v${updateBadge.latestVersion} ready`
-                    : updateBadge.status === "downloading"
-                      ? `${updateBadge.progress}%`
-                      : `v${updateBadge.latestVersion}`}
-                </span>
-              </button>
-            )}
+                {updateBadge && (
+                  <button
+                    className={`update-badge is-${updateBadge.status}`}
+                    onClick={() => openSettings("About")}
+                    title={
+                      updateBadge.status === "downloaded"
+                        ? `Dizel ${updateBadge.latestVersion} is ready — open Settings to restart`
+                        : updateBadge.status === "downloading"
+                          ? `Downloading Dizel ${updateBadge.latestVersion} — ${updateBadge.progress}%`
+                          : `Dizel ${updateBadge.latestVersion} is available`
+                    }
+                    aria-label="Open update settings"
+                  >
+                    <Icon name="download" size={12} />
+                    <span>
+                      {updateBadge.status === "downloaded"
+                        ? `v${updateBadge.latestVersion} ready`
+                        : updateBadge.status === "downloading"
+                          ? `${updateBadge.progress}%`
+                          : `v${updateBadge.latestVersion}`}
+                    </span>
+                  </button>
+                )}
+              </div>
+
+            {/* The switch is a launcher, not a permanent control: once the
+                chat has messages the header belongs to the conversation. The
+                wrapper stays so the header grid keeps its three columns. */}
+            <div className="surface-switch is-header">
+              {messages.length === 0 && <SurfaceTabs />}
+            </div>
 
             <div className="header-actions">
               {messages.length > 0 && (
@@ -379,6 +429,16 @@ export default function App() {
                 <Icon name="download" size={14} />
               </button>
               )}
+              {messages.length > 0 && (
+                <button
+                  className="hdr-btn"
+                  onClick={() => requestPreview()}
+                  title="Live preview"
+                  aria-label="Open live preview"
+                >
+                  <Icon name="monitor" size={14} />
+                </button>
+              )}
               <button
                 className="hdr-btn"
                 data-capability="artifacts"
@@ -388,14 +448,6 @@ export default function App() {
                 aria-pressed={artifactsOpen}
               >
                 <Icon name="folder" size={14} />
-              </button>
-              <button
-                className="hdr-btn"
-                onClick={toggleStatusBar}
-                title={statusBarOpen ? "Hide status bar" : "Show status bar"}
-                aria-label={statusBarOpen ? "Hide status bar" : "Show status bar"}
-              >
-                <Icon name={statusBarOpen ? "chevronDown" : "chevronUp"} size={14} />
               </button>
               <button
                 className="hdr-btn"
@@ -416,7 +468,7 @@ export default function App() {
             <span />
           </div>
 
-              <ChatView />
+              <ChatView composerHostRef={composerFlip.ref} />
 
           {showCtxWarning && (
             <div className="banner-wrap">
@@ -478,12 +530,18 @@ export default function App() {
             </div>
           )}
 
-              {!inlineComposer && <Composer />}
+              {!inlineComposer && <Composer hostRef={composerFlip.ref} />}
             </div>
 
             <AttachmentPreview />
             <ArtifactsRail />
           </div>
+
+          {/* Outside the chat column: the dock needs the main width so it can
+              take space from the conversation instead of covering it. */}
+          <ChatPreviewHost />
+          </>
+          )}
           <div className={statusBarOpen ? "statusbar-wrap is-open" : "statusbar-wrap"}>
             <StatusBar />
           </div>
@@ -492,11 +550,134 @@ export default function App() {
         </main>
       </div>
 
-      <SettingsDialog />
-      <ProfileDialog />
-      <PluginsDialog />
-      <ToolApprovalDialog />
-      <PlanApprovalDialog />
+      <Overlay
+        open={settingsOpen}
+        onClose={closeSettings}
+        label="Settings"
+        className="modal settings-modal"
+        initialFocus="first"
+      >
+        <Suspense fallback={<SettingsSkeleton chrome />}>
+          <SettingsPanel />
+        </Suspense>
+      </Overlay>
+      <Overlay
+        open={profileOpen}
+        onClose={closeProfile}
+        label="Profile"
+        className="modal profile-modal"
+        initialFocus="first"
+      >
+        <Suspense fallback={<div className="overlay-loading" role="status">Loading profile…</div>}>
+          <ProfilePanel />
+        </Suspense>
+      </Overlay>
+      <Overlay
+        open={pluginsOpen}
+        onClose={closePlugins}
+        label="Plugins"
+        className="modal plugins-modal"
+        initialFocus="first"
+      >
+        <Suspense fallback={<div className="overlay-loading" role="status">Loading plugins…</div>}>
+          <PluginsPanel />
+        </Suspense>
+      </Overlay>
+      <Overlay
+        open={releaseNotesOpen}
+        onClose={closeReleaseNotes}
+        label="Release notes"
+        className="modal release-notes-modal"
+        initialFocus="first"
+      >
+        <Suspense fallback={<div className="overlay-loading" role="status">Loading release notes…</div>}>
+          <ReleaseNotesPanel onClose={closeReleaseNotes} />
+        </Suspense>
+      </Overlay>
+      <Overlay
+        open={paletteOpen}
+        onClose={closePalette}
+        label="Command palette"
+        className="command-palette"
+        initialFocus={() => document.querySelector<HTMLInputElement>(".command-palette input")}
+      >
+        <Suspense fallback={<div className="overlay-loading" role="status">Loading commands…</div>}>
+          <CommandPalettePanel />
+        </Suspense>
+      </Overlay>
+      <Overlay
+        open={compareOpen}
+        onClose={closeCompare}
+        label="Compare versions"
+        className="modal compare-panel"
+        initialFocus="first"
+      >
+        <Suspense fallback={<div className="overlay-loading" role="status">Loading comparison…</div>}>
+          {compare && <ComparePanel state={compare} onClose={closeCompare} />}
+        </Suspense>
+      </Overlay>
+      <Overlay
+        open={feedbackOpen}
+        onClose={closeFeedback}
+        label="Response feedback"
+        className={`modal feedback-modal${feedback?.rating === "up" ? " is-up" : " is-down"}`}
+        initialFocus="first"
+      >
+        <Suspense fallback={<div className="overlay-loading" role="status">Loading feedback…</div>}>
+          {feedback && (
+            <FeedbackPanel
+              state={feedback}
+              onDraftChange={setFeedbackDraft}
+              onSave={saveFeedback}
+              onSkip={closeFeedback}
+              onRemove={removeFeedback}
+            />
+          )}
+        </Suspense>
+      </Overlay>
+      <Overlay
+        open={Boolean(approval)}
+        onClose={() => undefined}
+        onEscape={() => approvalEscape.current()}
+        label={shownApproval ? shownApproval.action === "delete" ? "Delete file" : "Approve file change" : "Tool approval"}
+        className={`modal tool-approval${shownApproval?.action === "delete" ? " is-delete" : ""}`}
+        closeOnBackdrop={false}
+        initialFocus={() => document.querySelector<HTMLElement>(".tool-approval-actions button")}
+      >
+        <Suspense fallback={<div className="overlay-loading" role="status">Loading approval…</div>}>
+          <ToolApprovalPanel onEscapeReady={(handler) => { approvalEscape.current = handler; }} />
+        </Suspense>
+      </Overlay>
+      <Overlay
+        open={Boolean(commandApproval)}
+        onClose={() => undefined}
+        onEscape={() => commandEscape.current()}
+        label="Run command"
+        className="modal tool-approval command-approval"
+        closeOnBackdrop={false}
+        initialFocus={() => document.querySelector<HTMLElement>(".command-approval .tool-approval-actions button")}
+      >
+        <Suspense fallback={<div className="overlay-loading" role="status">Loading command…</div>}>
+          <CommandApprovalPanel
+            onEscapeReady={(handler) => {
+              commandEscape.current = handler;
+            }}
+          />
+        </Suspense>
+      </Overlay>
+      <Overlay
+        open={Boolean(planApproval)}
+        onClose={() => undefined}
+        onEscape={() => planEscape.current()}
+        label="Plan approval"
+        className="modal plan-approval"
+        closeOnBackdrop={false}
+        initialFocus={() => document.querySelector<HTMLElement>(".plan-approval-actions button")}
+      >
+        <Suspense fallback={<div className="overlay-loading" role="status">Loading plan…</div>}>
+          <PlanApprovalPanel onEscapeReady={(handler) => { planEscape.current = handler; }} />
+        </Suspense>
+      </Overlay>
 
       {dragging && (
         <div className="drop-overlay">

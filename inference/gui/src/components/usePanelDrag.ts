@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type {
   KeyboardEvent as ReactKeyboardEvent,
   PointerEvent as ReactPointerEvent,
+  RefObject,
 } from "react";
 
 const EDGE = 12;
@@ -29,8 +30,8 @@ interface DragState {
 }
 
 /** Pointer and keyboard movement for a free-floating panel. */
-export function usePanelDrag() {
-  const ref = useRef<HTMLDivElement | null>(null);
+export function usePanelDrag(rootRef: RefObject<HTMLDivElement>) {
+  const ref = rootRef;
   const drag = useRef<DragState | null>(null);
   const livePos = useRef<{ x: number; y: number } | null>(null);
   const [pos, setPos] = useState<{ x: number; y: number } | null>(null);

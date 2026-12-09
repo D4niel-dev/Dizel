@@ -57,12 +57,16 @@ export function resolveSidecar(): Promise<SidecarInfo> {
       settle(() => reject(new Error(message)));
     });
 
-    // The sidecar may already be up if the window reloaded after boot.
-    void bridge.getSidecar().then((info) => {
-      if (!info) return;
-      resolved = info;
-      settle(() => resolve(info));
-    });
+    void bridge.getSidecar().then((snapshot) => {
+      if (settled) return;
+      if (snapshot.info) {
+        const info = snapshot.info;
+        resolved = info;
+        settle(() => resolve(info));
+      } else if (snapshot.error) {
+        settle(() => reject(new Error(snapshot.error)));
+      }
+    }).catch(() => undefined);
   }).catch((error: unknown) => {
     pending = null;
     throw error;

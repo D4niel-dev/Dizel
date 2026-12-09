@@ -130,7 +130,10 @@ class DeleteToolTests(unittest.TestCase):
         self.assertIn("Failed:", result)
         self.assertTrue(target.exists())
 
+    @mock.patch.object(tools, "compact_enabled", lambda: False)
     def test_delete_is_gated_like_other_reviewed_writes(self):
+        # Compact mode is a user setting; the advertised set must not depend on
+        # whatever .dizel/settings.json happens to say on this machine.
         self.assertNotIn("delete_file", tools.catalog())
         self.assertIn("delete_file", tools.catalog(include_writes=True))
         self.assertNotIn("delete_file", tools.prompt_block(allow_writes=False))

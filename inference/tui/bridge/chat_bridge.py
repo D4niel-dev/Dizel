@@ -1,5 +1,6 @@
 import itertools
 import threading
+import time
 
 from textual.app import App
 from textual.message import Message
@@ -41,6 +42,7 @@ class ChatBridge:
         self._tokens_uncounted = 0
         self._prev_max_tokens = None
         self._tool_keys = itertools.count(1)
+        self._subagent_keys = itertools.count(1)
 
     # ── Thread marshalling ───────────────────────────────────────────
     def _ui(self, fn, *args) -> None:
@@ -222,6 +224,100 @@ class ChatBridge:
         return None
 
     # ── Generation ───────────────────────────────────────────────────
+
+    def _delegate_subagent(self, args: dict) -> str:
+        """Run one child through the shared runner and report it as a tool row.
+
+        The terminal has no command dialog, so children get the write and plan
+        approvals but not the command tool.
+        """
+        from dizel_core.subagents import SubagentRequest, SubagentRunner
+        from inference.tui.bridge.subagent_bridge import SubagentBridge
+
+        goal = str(args.get("goal") or "").strip()
+        if not goal:
+            return "[spawn_agent] A goal is required."
+        if len(goal) > 20_000:
+            return "[spawn_agent] That goal is too long."
+
+        title = str(args.get("title") or "").strip()
+        if not title:
+            title = " ".join(goal.split())[:56].rstrip(" .,:;")
+        if len(title) > 64:
+            title = title[:63].rstrip() + "…"
+        child_id = f"tui-sub-{next(self._subagent_keys)}"
+        last = {"tools": 0}
+
+        def on_start(request) -> tuple[str, str, str]:
+            self._post(SubagentBridge.Started(child_id, title or "Sub-agent", goal))
+            return child_id, title or "Sub-agent", ""
+
+        def emit(event: dict) -> None:
+            phase = str(event.get("phase") or "")
+            if phase == "update":
+                count = int(event.get("tool_count") or 0)
+                last["tools"] = count
+                self._post(
+                    SubagentBridge.Updated(
+                        child_id,
+                        str(event.get("status") or "running"),
+                        str(event.get("detail") or ""),
+                        count,
+                    )
+                )
+            elif phase == "done":
+                self._post(
+                    SubagentBridge.Finished(
+                        child_id,
+                        str(event.get("status") or "failed"),
+                        result=str(event.get("result") or ""),
+                        error=str(event.get("error") or ""),
+                        tool_count=int(event.get("tool_count") or 0),
+                        elapsed_ms=float(event.get("elapsed_ms") or 0),
+                    )
+                )
+
+        def approve(change, _event_emit, _tool_id, _session_id) -> bool:
+            self._post(
+                SubagentBridge.Updated(
+                    child_id, "waiting", "Waiting for approval", last["tools"]
+                )
+            )
+            approved = self._approve_tool(change)
+            self._post(
+                SubagentBridge.Updated(child_id, "running", "", last["tools"])
+            )
+            return approved
+
+        runner = SubagentRunner(
+            parent_manager=self.manager,
+            emit=emit,
+            approve=approve,
+            allow_command=False,
+            tool_context={"subagent": True},
+            on_start=on_start,
+            prepare_child=lambda child: child.new_session(),
+            timeout=600,
+        )
+        outcome = runner.run(SubagentRequest(goal=goal, title=title))
+        self._post(
+            SubagentBridge.Finished(
+                child_id,
+                outcome.status,
+                result=outcome.text if outcome.ok else "",
+                error=outcome.error if not outcome.ok else "",
+                tool_count=outcome.tool_count,
+                elapsed_ms=outcome.elapsed_ms,
+            )
+        )
+        if outcome.ok:
+            text = outcome.text or "The sub-agent finished without a report."
+            return f"[spawn_agent] {outcome.title}\n{text}"
+        return (
+            f"[spawn_agent] {outcome.title} {outcome.status}: "
+            f"{outcome.error or 'no report'}"
+        )
+
     def send(self, text: str, display: dict | None = None) -> None:
         self._sync_provider_state()
         self._session_id = self.app.session_id
@@ -275,9 +371,11 @@ class ChatBridge:
         def on_tool_start(call: dict) -> None:
             from inference.tui.bridge.tool_bridge import ToolBridge
 
+            name = str(call.get("name") or "?")
+            if name == "spawn_agent":
+                return
             key = next(self._tool_keys)
             call["_tui_key"] = key
-            name = str(call.get("name") or "?")
             self._post(
                 ToolBridge.ToolStarted(
                     name, tool_registry.display_detail(call), key=key
@@ -293,6 +391,8 @@ class ChatBridge:
             from inference.tui.bridge.tool_bridge import ToolBridge
 
             name = str(call.get("name") or "?")
+            if name == "spawn_agent":
+                return
             key = int(call.get("_tui_key") or 0)
             details = tool_registry.ui_payload(call, outcome)
             if tool_registry.outcome_failed(name, outcome):
@@ -323,6 +423,7 @@ class ChatBridge:
             on_tool=on_tool,
             on_tool_start=on_tool_start,
             approve_tool=self._approve_tool,
+            delegate=self._delegate_subagent,
             display=display,
         )
 

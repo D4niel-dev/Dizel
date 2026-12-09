@@ -25,6 +25,11 @@ const fs = require("node:fs");
 const net = require("node:net");
 const crypto = require("node:crypto");
 const { spawn, spawnSync } = require("node:child_process");
+const {
+  pythonCandidates,
+  probePython,
+  resolvePython,
+} = require("./python-discovery.cjs");
 
 const IS_DEV = !app.isPackaged && process.env.DIZEL_PROD !== "1";
 // inference/gui/electron -> up three to the repo root (was two when this
@@ -36,6 +41,27 @@ const DEV_URL = "http://localhost:5173";
 
 // Captures are throwaway renders; they must not overwrite real geometry.
 const HEADLESS_CAPTURE = Boolean(process.env.DIZEL_SHOT);
+
+if (HEADLESS_CAPTURE) {
+  ipcMain.handle("smoke:native-enter", async (event) => {
+    const dbg = event.sender.debugger;
+    if (!dbg.isAttached()) dbg.attach("1.3");
+    const key = {
+      key: "Enter",
+      code: "Enter",
+      windowsVirtualKeyCode: 13,
+      nativeVirtualKeyCode: 13,
+    };
+    await dbg.sendCommand("Input.dispatchKeyEvent", {
+      ...key,
+      type: "keyDown",
+      text: "\r",
+      unmodifiedText: "\r",
+    });
+    await dbg.sendCommand("Input.dispatchKeyEvent", { ...key, type: "keyUp" });
+    return true;
+  });
+}
 
 // Set the AppUserModelID before any window exists: Windows binds the taskbar
 // button (and its icon/grouping) to it at window creation.
@@ -65,6 +91,7 @@ let sidecar = null;
 let sidecarInfo = null;
 let quitting = false;
 let lastPythonError = "";
+let lastSidecarError = "";
 /** Last bounds seen while the window was neither maximized nor fullscreen. */
 let lastNormalBounds = null;
 /** "normal" | "maximized" | "fullscreen" — tracked so transitions don't
@@ -92,69 +119,41 @@ let updateState = {
 };
 
 // ── Python discovery ─────────────────────────────────────────────────────────
-// The machine has several interpreters and only some have the app's
-// dependencies, so candidates are probed rather than assumed.
 
-function probe(exe, args) {
+function readPythonCache(cachePath) {
   try {
-    const res = spawnSync(exe, [...args, "-c", "import fastapi, uvicorn; print('dizel-ok')"], {
-      timeout: 25000,
-      encoding: "utf8",
-      windowsHide: true,
-    });
-    if (res.error) lastPythonError = `${exe}: ${res.error.message}`;
-    return res.status === 0 && String(res.stdout || "").includes("dizel-ok");
-  } catch (err) {
-    lastPythonError = `${exe}: ${err.message}`;
-    return false;
-  }
-}
-
-function candidates() {
-  const list = [];
-  if (process.env.DIZEL_PYTHON) list.push({ exe: process.env.DIZEL_PYTHON, args: [] });
-
-  const venvWin = path.join(REPO_ROOT, ".venv", "Scripts", "python.exe");
-  const venvNix = path.join(REPO_ROOT, ".venv", "bin", "python");
-  if (fs.existsSync(venvWin)) list.push({ exe: venvWin, args: [] });
-  if (fs.existsSync(venvNix)) list.push({ exe: venvNix, args: [] });
-
-  list.push({ exe: "python", args: [] });
-
-  if (process.platform === "win32") {
-    list.push({ exe: "py", args: ["-3"] });
-    const localAppData = process.env.LOCALAPPDATA;
-    if (localAppData) {
-      for (const v of ["Python314", "Python313", "Python312", "Python311"]) {
-        const exe = path.join(localAppData, "Programs", "Python", v, "python.exe");
-        if (fs.existsSync(exe)) list.push({ exe, args: [] });
-      }
-    }
-  }
-  return list;
-}
-
-function resolvePython() {
-  const cachePath = path.join(app.getPath("userData"), "python.json");
-  try {
-    const cached = JSON.parse(fs.readFileSync(cachePath, "utf8"));
-    if (cached.exe && probe(cached.exe, cached.args || [])) return cached;
+    return JSON.parse(fs.readFileSync(cachePath, "utf8"));
   } catch {
-    /* no cache yet */
+    return null;
   }
+}
 
-  for (const candidate of candidates()) {
-    if (probe(candidate.exe, candidate.args)) {
-      try {
-        fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-        fs.writeFileSync(cachePath, JSON.stringify(candidate));
-      } catch {
-        /* caching is a nicety, not a requirement */
-      }
-      return candidate;
-    }
-  }
-  return null;
+function writePythonCache(cachePath, candidate) {
+  fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+  fs.writeFileSync(cachePath, JSON.stringify(candidate));
+}
+
+async function resolvePythonCandidate() {
+  const cachePath = path.join(app.getPath("userData"), "python.json");
+  const result = await resolvePython({
+    candidates: pythonCandidates({
+      env: process.env,
+      platform: process.platform,
+      repoRoot: REPO_ROOT,
+      existsSync: fs.existsSync,
+    }),
+    cachePath,
+    probe: (candidate) => probePython(candidate, { spawn }),
+    readCache: () => readPythonCache(cachePath),
+    writeCache: (candidate) => writePythonCache(cachePath, candidate),
+  });
+  lastPythonError = result.error;
+  return result.python;
+}
+
+function recordSidecarError(message) {
+  lastSidecarError = message;
+  sidecarInfo = null;
 }
 
 // ── Session handoff ─────────────────────────────────────────────────────────
@@ -215,7 +214,8 @@ async function waitForHealth(port, timeoutMs = 60000) {
 }
 
 async function startSidecar() {
-  const python = resolvePython();
+  lastSidecarError = "";
+  const python = await resolvePythonCandidate();
   if (!python) {
     throw new Error(
       "No Python interpreter with FastAPI + Uvicorn was found.\n" +
@@ -288,6 +288,7 @@ async function startSidecar() {
 
   sidecar = { proc, port, token };
   sidecarInfo = { port, token };
+  lastSidecarError = "";
   console.log(`[dizel] sidecar ready on 127.0.0.1:${port}`);
   return sidecarInfo;
 }
@@ -689,7 +690,12 @@ function createWindow() {
         if (win.isMaximized()) win.unmaximize();
         win.setSize(size[0], size[1]);
       }
-      const delay = Number(process.env.DIZEL_SHOT_DELAY || 4000);
+      const delay = Math.max(0, Number(process.env.DIZEL_SHOT_DELAY || 4000));
+      const startupDelay = Math.max(
+        0,
+        Number(process.env.DIZEL_SHOT_STARTUP_DELAY_MS || 0),
+      );
+      const startedAt = Date.now();
       setTimeout(async () => {
         try {
           const scriptFile = process.env.DIZEL_SHOT_JS_FILE;
@@ -701,6 +707,8 @@ function createWindow() {
             console.log(`[dizel] shot js → ${JSON.stringify(result)}`);
             await new Promise((r) => setTimeout(r, 1500));
           }
+          const remaining = delay - (Date.now() - startedAt);
+          if (remaining > 0) await new Promise((r) => setTimeout(r, remaining));
           // An occluded window can hand back a frame from seconds ago, so CDP
           // is used to force a fresh paint; capturePage is the fallback.
           let png = null;
@@ -725,7 +733,7 @@ function createWindow() {
           console.error("[dizel] screenshot failed:", err);
         }
         app.quit();
-      }, delay);
+      }, startupDelay > 0 ? 0 : delay);
     });
   }
 }
@@ -834,14 +842,23 @@ app.whenReady().then(async () => {
     // looser policy for its inline HMR preamble.
     if (!IS_DEV) {
       session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+        // The app document is file://. Preview pages are served from loopback
+        // and must keep their own policy: applying the app CSP to them would
+        // block their scripts, styles, and API calls.
+        if (!details.url.startsWith("file://")) {
+          callback({ responseHeaders: details.responseHeaders });
+          return;
+        }
         callback({
           responseHeaders: {
             ...details.responseHeaders,
             "Content-Security-Policy": [
               // blob: is required for the profile avatar — it is fetched with the
-              // launch token and handed to <img> as an object URL.
+              // launch token and handed to <img> as an object URL. frame-src is
+              // the live preview canvas: loopback only, never the public web.
               "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; " +
-                "script-src 'self'; connect-src http://127.0.0.1:*",
+                "script-src 'self'; connect-src http://127.0.0.1:*; " +
+                "frame-src http://127.0.0.1:* http://localhost:* http://[::1]:*",
             ],
           },
         });
@@ -860,12 +877,20 @@ app.whenReady().then(async () => {
     });
 
     try {
+      const startupDelay = HEADLESS_CAPTURE
+        ? Math.max(0, Number(process.env.DIZEL_SHOT_STARTUP_DELAY_MS || 0))
+        : 0;
+      if (startupDelay > 0) {
+        await new Promise((resolve) => setTimeout(resolve, startupDelay));
+      }
       const info = await startSidecar();
       win?.webContents.send("sidecar:ready", info);
     } catch (err) {
       console.error("[dizel] sidecar failed:", err);
-      win?.webContents.send("sidecar:error", String(err?.message || err));
-      dialog.showErrorBox("Dizel could not start", String(err?.message || err));
+      const message = String(err?.message || err);
+      recordSidecarError(message);
+      win?.webContents.send("sidecar:error", message);
+      if (!HEADLESS_CAPTURE) dialog.showErrorBox("Dizel could not start", message);
     }
 
     win.on("focus", () => win.flashFrame(false));
@@ -891,7 +916,10 @@ app.whenReady().then(async () => {
   });
 }
 
-ipcMain.handle("sidecar:info", () => sidecarInfo);
+ipcMain.handle("sidecar:info", () => ({
+  info: sidecarInfo,
+  error: lastSidecarError,
+}));
 
 ipcMain.handle("sidecar:restart", async () => {
   try {
@@ -907,6 +935,7 @@ ipcMain.handle("sidecar:restart", async () => {
     return { ok: true, info };
   } catch (error) {
     const message = String(error?.message || error);
+    recordSidecarError(message);
     for (const window of BrowserWindow.getAllWindows()) {
       window.webContents.send("sidecar:error", message);
     }
@@ -950,11 +979,11 @@ ipcMain.handle("app:pending-session", () => {
   return sessionId;
 });
 
-ipcMain.handle("app:open-in-terminal", (_event, sessionId) => {
+ipcMain.handle("app:open-in-terminal", async (_event, sessionId) => {
   const id = String(sessionId || "").trim();
   if (!/^[\w.-]+$/.test(id)) return { ok: false, error: "Invalid session id." };
 
-  const python = resolvePython();
+  const python = await resolvePythonCandidate();
   if (!python) {
     return { ok: false, error: "No Python with the Dizel dependencies was found." };
   }
@@ -988,6 +1017,25 @@ ipcMain.handle("app:open-external", async (_event, url) => {
     return true;
   }
   return false;
+});
+
+ipcMain.handle("app:open-in-editor", async (_event, target) => {
+  if (typeof target !== "string" || !target) {
+    return { ok: false, error: "Choose a workspace first." };
+  }
+  const resolved = path.resolve(target);
+  if (!fs.existsSync(resolved)) {
+    return { ok: false, error: "That folder is no longer on disk." };
+  }
+  try {
+    // The vscode:// handler is installed by VS Code itself, so this works
+    // without guessing where the CLI lives on PATH.
+    const forward = resolved.replace(/\\/g, "/");
+    await shell.openExternal("vscode://file/" + encodeURI(forward));
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) };
+  }
 });
 
 // ── Update bridge ────────────────────────────────────────────────────────────
@@ -1073,6 +1121,7 @@ ipcMain.handle("system:stats", () => {
     ramUsedMb: Math.round((totalMem - freeMem) / 1048576),
     ramTotalMb: Math.round(totalMem / 1048576),
     platform: os.platform(),
+    hostname: os.hostname(),
     uptimeSec: Math.round(os.uptime()),
   };
 });
@@ -1117,6 +1166,15 @@ ipcMain.handle("dialog:save-json", async (_event, { defaultName, json }) => {
   } catch (error) {
     return { error: String(error?.message ?? error) };
   }
+});
+
+// The Agent surface needs the folder itself, not the attachments inside it.
+ipcMain.handle("dialog:pick-directory", async () => {
+  const result = await dialog.showOpenDialog(win, {
+    title: "Choose an agent workspace",
+    properties: ["openDirectory", "createDirectory"],
+  });
+  return result.canceled ? "" : result.filePaths[0] ?? "";
 });
 
 ipcMain.handle("dialog:pick-folder", async () => {
@@ -1218,6 +1276,165 @@ ipcMain.handle("fs:data-url", async (_event, filePath) => {
   } catch (error) {
     return { ok: false, error: error.message };
   }
+});
+
+
+// ── Agent workbench: folder listing and user-run terminals ────────────────
+// These are user-initiated tools, not model tools. The renderer only ever sees
+// paths inside the selected Agent workspace, and every command is explicit in
+// the panel before it runs.
+
+const TERMINALS = new Map();
+let terminalSeq = 0;
+const TERMINAL_MAX_OUTPUT = 500_000;
+const TERMINAL_TIMEOUT_MS = 120_000;
+const WORKBENCH_SKIP = new Set([".git", "node_modules", "__pycache__", ".venv", "dist"]);
+
+function isInside(root, target) {
+  const rel = path.relative(root, target);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+async function realDirectory(candidate) {
+  const resolved = await fs.promises.realpath(candidate);
+  const stat = await fs.promises.stat(resolved);
+  if (!stat.isDirectory()) throw new Error("That is not a folder.");
+  return resolved;
+}
+
+ipcMain.handle("fs:list-dir", async (_event, options) => {
+  try {
+    const { path: requested, root } = options || {};
+    const base = await realDirectory(root || requested);
+    const target = await realDirectory(requested || base);
+    if (!isInside(base, target)) {
+      return { ok: false, error: "That folder is outside the workspace." };
+    }
+    const rows = await fs.promises.readdir(target, { withFileTypes: true });
+    const entries = rows
+      .filter((entry) => !WORKBENCH_SKIP.has(entry.name))
+      .map((entry) => ({
+        name: entry.name,
+        path: path.join(target, entry.name),
+        dir: entry.isDirectory(),
+      }))
+      .sort((a, b) => (a.dir === b.dir ? a.name.localeCompare(b.name) : a.dir ? -1 : 1));
+    return {
+      ok: true,
+      root: base,
+      path: target,
+      entries: entries.slice(0, 400),
+      truncated: entries.length > 400,
+    };
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) };
+  }
+});
+
+function stopTerminal(id, signal = "SIGTERM") {
+  const record = TERMINALS.get(id);
+  if (!record) return;
+  const { child } = record;
+  try {
+    if (process.platform === "win32" && child.pid) {
+      spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+    } else {
+      child.kill(signal);
+    }
+  } catch {
+    /* the process may already be gone */
+  }
+}
+
+ipcMain.handle("terminal:start", async (event, options) => {
+  const { command, cwd, root, shell } = options || {};
+  if (typeof command !== "string" || !command.trim()) {
+    return { ok: false, error: "Type a command first." };
+  }
+  if (command.length > 4000) {
+    return { ok: false, error: "That command is too long." };
+  }
+  const shells = {
+    powershell: { exe: "powershell.exe", args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command] },
+    cmd: { exe: "cmd.exe", args: ["/d", "/s", "/c", command] },
+    bash: { exe: "bash", args: ["-lc", command] },
+  };
+  const spec = shells[shell] || shells.powershell;
+  let target;
+  try {
+    const base = await realDirectory(root || cwd);
+    target = await realDirectory(cwd || base);
+    if (!isInside(base, target)) {
+      return { ok: false, error: "That folder is outside the workspace." };
+    }
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) };
+  }
+
+  const id = "term_" + (++terminalSeq);
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
+  let child;
+  try {
+    child = spawn(spec.exe, spec.args, {
+      cwd: target,
+      windowsHide: true,
+      env,
+    });
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) };
+  }
+
+  const sender = event.sender;
+  const record = { child, output: 0, timer: null, capped: false };
+  TERMINALS.set(id, record);
+  const send = (stream, text) => {
+    if (sender.isDestroyed()) return;
+    sender.send("terminal:data", { id, stream, text });
+  };
+  const append = (stream, chunk) => {
+    if (record.capped) return;
+    const text = String(chunk);
+    const room = TERMINAL_MAX_OUTPUT - record.output;
+    if (text.length >= room) {
+      record.capped = true;
+      send(stream, text.slice(0, Math.max(0, room)) + "\n[output limit reached]\n");
+      stopTerminal(id);
+      return;
+    }
+    record.output += text.length;
+    send(stream, text);
+  };
+
+  child.stdout.on("data", (chunk) => append("stdout", chunk));
+  child.stderr.on("data", (chunk) => append("stderr", chunk));
+  child.on("error", (error) => {
+    append("stderr", String(error?.message || error) + "\n");
+  });
+  child.on("close", (code) => {
+    const active = TERMINALS.get(id);
+    if (active?.timer) clearTimeout(active.timer);
+    TERMINALS.delete(id);
+    if (!sender.isDestroyed()) sender.send("terminal:exit", { id, code });
+  });
+  record.timer = setTimeout(() => {
+    append("stderr", "\n[stopped after 2 minutes]\n");
+    stopTerminal(id);
+  }, TERMINAL_TIMEOUT_MS);
+
+  return { ok: true, id };
+});
+
+ipcMain.handle("terminal:stop", (_event, id) => {
+  stopTerminal(id, "SIGKILL");
+  return { ok: true };
+});
+
+app.on("before-quit", () => {
+  for (const id of TERMINALS.keys()) stopTerminal(id, "SIGKILL");
 });
 
 ipcMain.handle("fs:read-text", async (_event, filePath) => {

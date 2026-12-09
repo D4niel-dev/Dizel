@@ -17,7 +17,7 @@ function sinceLabel(value: string): string {
   return date.toLocaleDateString(undefined, { month: "short", year: "numeric" });
 }
 
-export function ProfileDialog() {
+export function ProfilePanel() {
   const open = useChat((s) => s.profileOpen);
   const close = useChat((s) => s.closeProfile);
   const username = useChat((s) => s.username);
@@ -48,17 +48,6 @@ export function ProfileDialog() {
     setFile(null);
     setBusy(false);
   }, [open, username, avatarUrl, profile]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") close();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [open, close]);
-
-  if (!open) return null;
 
   const choose = (event: ChangeEvent<HTMLInputElement>) => {
     const picked = event.target.files?.[0];
@@ -92,22 +81,12 @@ export function ProfileDialog() {
     greetingStyle === "simple" ? `Hey ${displayName}.` : `${greeting()}, ${displayName}!`;
 
   return (
-    <div
-      className="modal-backdrop"
-      onMouseDown={(event) => event.target === event.currentTarget && close()}
-    >
-      <div
-        className="modal profile-modal"
-        data-accent={accent}
-        role="dialog"
-        aria-modal="true"
-        aria-label="Profile"
-      >
-        <button className="modal-x profile-close" onClick={close} aria-label="Close profile">
-          <Icon name="close" size={13} />
-        </button>
+    <>
+      <button className="modal-x profile-close" onClick={close} aria-label="Close profile">
+        <Icon name="close" size={13} />
+      </button>
 
-        <div className="profile-layout">
+      <div className="profile-layout" data-accent={accent}>
           <aside className="profile-side">
             <div className="profile-header-glow" />
 
@@ -307,8 +286,7 @@ export function ProfileDialog() {
               {busy ? "Saving…" : "Save"}
             </button>
           </footer>
-        </div>
       </div>
-    </div>
+    </>
   );
 }

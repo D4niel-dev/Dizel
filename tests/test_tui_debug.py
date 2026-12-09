@@ -16,6 +16,7 @@ from inference.tui.panels.modals.debug_panel import DebugPanelModal
 from inference.tui.panels.status_bar import StatusBar
 from inference.tui.panels.workspace import WorkspacePanel
 from inference.tui.rendering.assistant_message import AssistantMessage
+from inference.tui.rendering.subagent_block import SubagentLine
 from inference.tui.rendering.tool_block import ToolLine
 
 
@@ -155,6 +156,51 @@ class DebugModeTests(unittest.TestCase):
         self.assertIn("Source: https://github.com/D4niel-dev/Dizel", detail)
         self.assertFalse(before)
         self.assertTrue(expanded)
+
+
+    def test_sub_fixture_mounts_every_state_and_clears(self):
+        async def script(app, pilot):
+            await self._debug(app, pilot, "/debug on")
+            command = registry.lookup("sub")
+            self.assertIsNotNone(command)
+            await command.execute(app, parse_command("/sub"))
+            await pilot.pause()
+            rows = list(app.query(SubagentLine))
+            statuses = [row.status for row in rows]
+            done = next(row for row in rows if row.status == "done")
+            before = done.expanded
+            done.action_toggle()
+            await pilot.pause()
+            expanded = done.expanded
+            text = done.output_text()
+            await command.execute(app, parse_command("/sub clear"))
+            await pilot.pause()
+            return (
+                statuses,
+                before,
+                expanded,
+                text,
+                len(list(app.query(SubagentLine))),
+            )
+
+        statuses, before, expanded, text, remaining = self._run(script)
+        self.assertEqual(statuses, ["running", "waiting", "done", "failed"])
+        self.assertFalse(before)
+        self.assertTrue(expanded)
+        self.assertIn("No files were changed.", text)
+        self.assertEqual(remaining, 0)
+
+    def test_sub_fixture_rejects_debug_off(self):
+        async def script(app, pilot):
+            await registry.lookup("sub").execute(app, parse_command("/sub done"))
+            await pilot.pause()
+            notice = _plain(app.query_one("NoticeLine"))
+            return app.debug_mode, len(list(app.query(SubagentLine))), notice
+
+        enabled, rows, notice = self._run(script)
+        self.assertFalse(enabled)
+        self.assertEqual(rows, 0)
+        self.assertIn("Debug mode is off", notice)
 
     def test_staged_update_shows_a_persistent_badge(self):
         async def script(app, pilot):

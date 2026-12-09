@@ -127,6 +127,27 @@ def validate_dpo(path: str, meta: dict):
     return count, hashes
 
 
+def validate_grpo(path: str, meta: dict):
+    count = 0
+    hashes = set()
+    for record in iter_jsonl(path):
+        count += 1
+        prompt = record.get("prompt_messages")
+        answer = record.get("answer")
+        expect(isinstance(prompt, list) and prompt,
+               f"{path}: record {count} has no prompt_messages")
+        expect(isinstance(answer, str) and answer.strip(),
+               f"{path}: record {count} has no verifiable answer")
+        expect(record.get("hash"), f"{path}: record {count} has no hash")
+        expect(record["hash"] not in hashes, f"{path}: duplicate hash at record {count}")
+        hashes.add(record["hash"])
+        expect(int(record.get("prompt_tokens", 0)) > 0,
+               f"{path}: record {count} has no prompt_tokens")
+    expect(count == meta["records"], f"{path}: record count {count} != {meta['records']}")
+    expect(count == meta["actual_prompts"], f"{path}: prompt count {count} != {meta['actual_prompts']}")
+    return count, hashes
+
+
 def main() -> None:
     base = os.path.join(ROOT, "data", "v16", "posttrain")
     manifest_path = os.path.join(base, "manifest.json")
@@ -135,8 +156,11 @@ def main() -> None:
 
     expect(manifest.get("format") == "dizel-posttrain-v16",
            "unexpected post-training manifest format")
+    keys = ["sft", "distill", "dpo"]
+    if "grpo" in manifest and int(manifest["grpo"].get("records", 0)) > 0:
+        keys.append("grpo")
     paths = {}
-    for key in ("sft", "distill", "dpo"):
+    for key in keys:
         meta = manifest[key]
         path = os.path.normpath(os.path.join(ROOT, meta["path"]))
         expect(os.path.exists(path), f"missing {key} file: {path}")
@@ -163,6 +187,9 @@ def main() -> None:
               f"{tokens / total:7.3%}")
     print(f"Distill  {distill_count:>8,} records  {distill_tokens:>12,} loss tokens")
     print(f"DPO      {dpo_count:>8,} pairs    {len(dpo_hashes):>8,} unique")
+    if "grpo" in paths:
+        grpo_count, grpo_hashes = validate_grpo(paths["grpo"], manifest["grpo"])
+        print(f"GRPO     {grpo_count:>8,} prompts  {len(grpo_hashes):>8,} unique")
     print("post-training validation passed")
 
 

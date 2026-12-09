@@ -26,10 +26,12 @@ Usage (from the UI layer)
     )
 """
 
+import itertools
 import os
 import sys
 import threading
-from typing import Callable, List, Dict, Optional
+import time
+from typing import Any, Callable, List, Dict, Optional
 
 # Allow importing from project root. This module lives in dizel_core/, so the
 # repo root is exactly one level up; resolving further up breaks checkpoints
@@ -105,6 +107,77 @@ def plan_approved(calls: List[Dict], outcomes: List[str]) -> bool:
     )
 
 
+def _mentions_output_limit(message: str) -> bool:
+    """True when a provider's 400 is about the requested output length."""
+    text = (message or "").lower()
+    return any(
+        token in text
+        for token in ("max_tokens", "max_completion_tokens", "max output", "output tokens")
+    )
+
+
+class _ToolTextFilter:
+    """Hold back `<tool ...>...</tool>` while tokens stream.
+
+    Parsing needs the raw text, but the transcript does not: the tag is
+    protocol, not prose. Text is emitted with a small lag so a tag split across
+    tokens is still recognised, and anything left unflushed at the end is
+    dropped when it looks like an unterminated call.
+    """
+
+    OPEN = "<tool"
+    CLOSE = "</tool>"
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self._in_tool = False
+        self._swallow_break = False
+
+    def feed(self, piece: str) -> str:
+        self._buf += piece
+        out: list[str] = []
+        while True:
+            if self._in_tool:
+                end = self._buf.lower().find(self.CLOSE)
+                if end == -1:
+                    # Keep enough tail to catch a split closing tag.
+                    keep = len(self.CLOSE) - 1
+                    self._buf = self._buf[-keep:] if len(self._buf) > keep else self._buf
+                    return "".join(out)
+                self._buf = self._buf[end + len(self.CLOSE):]
+                self._in_tool = False
+                self._swallow_break = True
+                continue
+
+            start = self._buf.lower().find(self.OPEN)
+            if start != -1:
+                out.append(self._buf[:start])
+                self._buf = self._buf[start:]
+                header = self._buf.find(">")
+                if header == -1:
+                    return "".join(out)
+                self._buf = self._buf[header + 1:]
+                self._in_tool = True
+                continue
+
+            keep = len(self.OPEN) - 1
+            if len(self._buf) > keep:
+                out.append(self._buf[:-keep])
+                self._buf = self._buf[-keep:]
+            text = "".join(out)
+            if self._swallow_break and text:
+                text = text.lstrip("\n")
+                if text:
+                    self._swallow_break = False
+            return text
+
+    def flush(self) -> str:
+        rest, self._buf = self._buf, ""
+        if self._in_tool or rest.lower().lstrip().startswith(self.OPEN):
+            return ""
+        return rest
+
+
 class ChatManager:
     """
     Manages model loading, conversation history, and async generation.
@@ -146,6 +219,9 @@ class ChatManager:
         self.system_prompt:   str        = strip_legacy_mode_clause(
             str(self._cfg.get("system_prompt", SYSTEM_PROMPT) or "")
         )
+        # The prompt without the per-turn tool block. A forked sub-agent starts
+        # from this instead of inheriting the parent's protocol instructions.
+        self._base_system_prompt: str = self.system_prompt
         self.mode_prompt:     str        = ""
         self.profile_base:    str        = ""
         # Project rules and memory, refreshed before each turn.
@@ -166,7 +242,8 @@ class ChatManager:
         self.top_k               = samp.get("top_k", 50)
         self.top_p               = samp.get("top_p", 0.92)
         self.repetition_penalty  = samp.get("repetition_penalty", 1.15)
-        self.max_new_tokens      = samp.get("max_new_tokens", 2048)
+        # 0 means "size the reply to the model"; a number is an explicit cap.
+        self.max_new_tokens      = samp.get("max_new_tokens", 0)
 
         # Detect whether the user has customized sampling in Settings.
         # When customized, the active profile's / task-type sampling must
@@ -185,15 +262,67 @@ class ChatManager:
         self._api_provider   = None   # BaseProvider instance
         self._api_key        = ""
         self._api_model      = ""
+        self._vision_lock = threading.Lock()
+        self._vision_flags = {}
+        self._vision_unknown = set()
+        # Everything the provider said about the model: capabilities, parameter
+        # count, window. Filled by the same background probe as vision.
+        self._model_meta = {}
+        # Set by a tool round that burned the whole reply on thinking. The next
+        # provider call answers without a reasoning channel.
+        self._retry_no_think = False
+        self._vision_generation = 0
+        self._vision_inflight = None
+        self._vision_probe_seq = 0
+        self.VISION_PROBE_TIMEOUT = 4.0
         self._load_provider_state()
+
+    def fork(self) -> "ChatManager":
+        """A clean conversation on the same model, for one sub-agent run.
+
+        The parent is paused inside its tool round while the child works, so the
+        backend/provider reference can be shared. History, callbacks and the
+        generation slot are intentionally not shared.
+        """
+        child = ChatManager()
+        with self._backend_lock:
+            child._backend = self._backend
+            child._device = getattr(self, "_device", None)
+            child._checkpoint_path = getattr(self, "_checkpoint_path", "")
+        child._cfg = dict(self._cfg)
+        child._provider_slug = self._provider_slug
+        child._api_provider = self._api_provider
+        child._api_key = self._api_key
+        child._api_model = self._api_model
+        child._active_model = self._active_model
+        child._active_mode = self._active_mode
+        child._active_thinking_effort = self._active_thinking_effort
+        child._active_profile = self._active_profile
+        child.system_prompt = getattr(self, "_base_system_prompt", self.system_prompt)
+        child._base_system_prompt = child.system_prompt
+        child.profile_base = self.profile_base
+        child.mode_prompt = self.mode_prompt
+        child.turn_verbosity = self.turn_verbosity
+        child.temperature = self.temperature
+        child.top_k = self.top_k
+        child.top_p = self.top_p
+        child.repetition_penalty = self.repetition_penalty
+        child.max_new_tokens = self.max_new_tokens
+        child._sampling_customized = self._sampling_customized
+        child._vision_flags = dict(getattr(self, "_vision_flags", {}))
+        child._vision_unknown = set(getattr(self, "_vision_unknown", set()))
+        child._model_meta = dict(getattr(self, "_model_meta", {}))
+        child.new_session()
+        return child
 
     def _load_provider_state(self) -> None:
         """Load API provider config from disk."""
-        from .config_manager import decrypt_key
+        self._vision_generation = getattr(self, "_vision_generation", 0) + 1
+        from .config_manager import decrypt_key, provider_key
         api_cfg = self._cfg.get("api_router", {})
         self._provider_slug = api_cfg.get("provider", "local")
         self._api_model = api_cfg.get("model", "")
-        self._api_key = decrypt_key(api_cfg.get("api_key", ""))
+        self._api_key = decrypt_key(provider_key(self._cfg, self._provider_slug))
 
         if self._provider_slug != "local":
             try:
@@ -225,32 +354,68 @@ class ChatManager:
                     ConfigManager.save(self._cfg)
                     print(f"[ChatManager] Auto-selected model: {m_id}", flush=True)
 
-        self._probe_vision()
+        self._start_vision_probe()
 
-    def _probe_vision(self) -> None:
-        """Cache whether the active provider model accepts images.
-
-        Runs here rather than in `model_info` because that property is read on
-        every status poll, and the probe is a network call. A provider that cannot
-        answer leaves the cache empty, and `model_info` falls back to the name
-        heuristic.
-        """
+    def _start_vision_probe(self) -> None:
         if self._provider_slug == "local" or not self._api_model:
             return
-        from .providers import probe_vision
-
-        flags = getattr(self, "_vision_flags", None)
-        if flags is None:
-            flags = {}
-            self._vision_flags = flags
-        answer = probe_vision(self._api_provider, self._api_model)
-        if answer is None:
-            return
-        flags[(self._provider_slug, self._api_model)] = answer
-        print(
-            f"[ChatManager] Vision {answer} for {self._provider_slug}/{self._api_model}",
-            flush=True,
+        key = (self._provider_slug, self._api_model)
+        with self._vision_lock:
+            if key in self._vision_flags:
+                return
+            if self._vision_inflight == key:
+                return
+            self._vision_probe_seq += 1
+            probe_id = self._vision_probe_seq
+            self._vision_inflight = key
+            generation = self._vision_generation
+            provider = self._api_provider
+            model = self._api_model
+        thread = threading.Thread(
+            target=self._vision_probe_worker,
+            args=(key, probe_id, generation, provider, model),
+            daemon=True,
+            name="dizel-vision-probe",
         )
+        thread.start()
+        timer = threading.Timer(
+            self.VISION_PROBE_TIMEOUT,
+            self._finish_vision_probe,
+            args=(key, probe_id, generation, None, True),
+        )
+        timer.daemon = True
+        timer.start()
+
+    def _vision_probe_worker(self, key, probe_id, generation, provider, model) -> None:
+        from .providers import probe_model
+
+        meta = probe_model(provider, model)
+        self._finish_vision_probe(key, probe_id, generation, meta, False)
+
+    def _finish_vision_probe(
+        self, key, probe_id, generation, meta, timed_out
+    ) -> None:
+        with self._vision_lock:
+            if generation != self._vision_generation:
+                return
+            if self._vision_inflight != key or probe_id != self._vision_probe_seq:
+                return
+            self._vision_inflight = None
+            if not isinstance(meta, dict):
+                self._vision_unknown.add(key)
+                return
+            vision = meta.get("vision")
+            if isinstance(vision, bool):
+                self._vision_flags[key] = vision
+                self._vision_unknown.discard(key)
+            else:
+                # The provider did not say; keep the name heuristic.
+                self._vision_unknown.add(key)
+            self._model_meta[key] = {
+                "params": meta.get("params") or "",
+                "thinking": meta.get("thinking"),
+                "capabilities": meta.get("capabilities") or [],
+            }
 
     def reload_provider(self) -> None:
         """Re-read provider config (called after settings change)."""
@@ -322,11 +487,16 @@ class ChatManager:
         self._active_profile = profile
         # Only the mode half comes from the profile. Overwriting system_prompt here
         # is what silently discarded anything the user typed in Settings.
-        from .token_budget import split_profile_prompt
+        from .token_budget import native_thinking_clause, split_profile_prompt
 
         base, clause = split_profile_prompt(profile.system_prompt)
         self.profile_base = base
-        self.mode_prompt = clause
+        # A provider model with its own reasoning channel gets the same effort
+        # without the `<think>` instruction, which it would print verbatim.
+        if self._provider_slug != "local" and mode_name == "Thinking":
+            self.mode_prompt = native_thinking_clause(effort)
+        else:
+            self.mode_prompt = clause
 
         print(f"[ChatManager] Profile applied: {profile.label}", flush=True)
 
@@ -531,7 +701,10 @@ class ChatManager:
             info = self.model_info or {}
             return provider_limits.resolve("local", int(info.get("ctx_len") or 0) or None)
         overrides = (self._cfg.get("api_router") or {}).get(provider_limits.KEY)
-        return provider_limits.resolve(self._provider_slug, None, overrides)
+        # The model name matters: a provider's models do not share one window.
+        return provider_limits.resolve(
+            self._provider_slug, None, overrides, model=self._api_model
+        )
 
     @property
     def checkpoint_path(self) -> str:
@@ -541,15 +714,31 @@ class ChatManager:
     @property
     def model_info(self) -> dict:
         if self._provider_slug != "local" and self._api_provider is not None:
-            from .providers import resolve_vision
+            from .providers import resolve_vision_state
 
-            cached = getattr(self, "_vision_flags", {}).get(
-                (self._provider_slug, self._api_model)
+            key = (self._provider_slug, self._api_model)
+            with self._vision_lock:
+                cached = self._vision_flags.get(key)
+                probing = self._vision_inflight == key
+                meta = dict(self._model_meta.get(key) or {})
+            vision, vision_state = resolve_vision_state(
+                self._provider_slug, self._api_model, cached, probing
             )
-            return {
+            info = {
                 "provider": getattr(self._api_provider, "label", self._provider_slug),
-                "vision": resolve_vision(self._provider_slug, self._api_model, cached),
+                "vision": vision,
+                "vision_state": vision_state,
             }
+            # Only claim what the provider actually reported: a model with no
+            # `thinking` capability must not grow an effort control, and an
+            # unknown parameter count must leave the status bar's default line.
+            if meta.get("thinking") is not None:
+                info["thinking"] = bool(meta["thinking"])
+            if meta.get("params"):
+                info["params"] = meta["params"]
+            if meta.get("capabilities"):
+                info["capabilities"] = list(meta["capabilities"])
+            return info
         backend = self._current_backend()
         if backend is None or not backend.is_ready:
             return {}
@@ -557,6 +746,7 @@ class ChatManager:
         # Local Dizel backends are text-only; a multimodal backend must opt in
         # explicitly once it can actually accept image input.
         info.setdefault("vision", False)
+        info.setdefault("vision_state", "unsupported")
         return info
 
     # ── Conversation management ────────────────────────────────────────
@@ -630,7 +820,13 @@ class ChatManager:
         `display` is view metadata for the clients (skill chips) and is never
         forwarded to a provider: `_api_messages` copies role/content/images only.
         """
-        entry: Dict = {"role": "user", "content": user_text}
+        entry: Dict = {
+            "role": "user",
+            "content": user_text,
+            # Wall clock for the transcript. A restored session has no live
+            # timers, so "Worked for 7s" is rebuilt from these stamps.
+            "at": int(time.time() * 1000),
+        }
         if attachments:
             entry["attachments"] = attachments
         if images:
@@ -693,12 +889,18 @@ class ChatManager:
         on_thinking: Optional[Callable[[str], None]] = None,
         continuation: bool = False,
         display: Optional[Dict] = None,
+        eval_overrides: Optional[Dict[str, Any]] = None,
     ) -> None:
         """
         Send a user message and generate a response asynchronously.
 
         Routes to API provider or local torch inference based on active provider.
         Callbacks are called from the background thread.
+
+        ``eval_overrides`` is the evaluation-only protocol: when present the
+        generation uses that system prompt/sampling/max_tokens, sees only the
+        current turn, and leaves the transcript untouched. Ordinary chat never
+        passes it.
         """
         self.refresh_project_context()
 
@@ -806,6 +1008,7 @@ class ChatManager:
                         backend,
                         continuation,
                         display,
+                        eval_overrides,
                     ),
                     daemon=True,
                 )
@@ -852,7 +1055,13 @@ class ChatManager:
 
     # ── API provider generation ────────────────────────────────────────
 
-    def _commit_reply(self, text: str, continuation: bool) -> None:
+    def _commit_reply(
+        self,
+        text: str,
+        continuation: bool,
+        thinking: str = "",
+        thinking_ms: int = 0,
+    ) -> None:
         """Record an assistant reply.
 
         A continuation is not a new turn: the model kept writing the same answer,
@@ -862,9 +1071,86 @@ class ChatManager:
         """
         if continuation and self.history and self.history[-1].get("role") == "assistant":
             previous = self.history[-1].get("content", "")
-            self.history[-1]["content"] = f"{previous.rstrip()}\n\n{text.strip()}"
+            entry = self.history[-1]
+            entry["content"] = f"{previous.rstrip()}\n\n{text.strip()}"
+            entry["at"] = int(time.time() * 1000)
         else:
-            self.history.append({"role": "assistant", "content": text})
+            entry = {
+                "role": "assistant",
+                "content": text,
+                "at": int(time.time() * 1000),
+            }
+            self.history.append(entry)
+        # View metadata, like `display` on a user turn: `_api_messages` copies
+        # role/content/images only, so the model never sees it again.
+        if thinking:
+            entry["thinking"] = thinking
+            if thinking_ms:
+                entry["thinking_ms"] = thinking_ms
+
+    def _open_provider_stream(self, messages, kwargs, budget):
+        """Start the provider stream, shrinking the budget if it is rejected.
+
+        A model whose output ceiling is smaller than its window implies
+        (gpt-4-turbo, claude-3-opus) answers 400 for a `max_tokens` it cannot
+        honour. Halving once or twice is cheaper and more durable than a table
+        of every model's limit.
+        """
+        from .providers import ProviderError
+
+        attempt_budget = budget
+        for attempt in range(3):
+            stream = self._api_provider.stream_events(
+                messages=messages,
+                model=self._api_model,
+                key=self._api_key,
+                temperature=self.temperature,
+                max_tokens=attempt_budget,
+                **kwargs,
+            )
+            try:
+                first = next(stream)
+            except StopIteration:
+                return iter(())
+            except ProviderError as exc:
+                if (
+                    attempt < 2
+                    and attempt_budget > 1024
+                    and _mentions_output_limit(str(exc))
+                ):
+                    attempt_budget = max(1024, attempt_budget // 2)
+                    print(
+                        f"[budget] provider rejected {budget} output tokens; "
+                        f"retrying at {attempt_budget}",
+                        flush=True,
+                    )
+                    continue
+                raise
+            return itertools.chain([first], stream)
+        return iter(())
+
+    def _api_output_budget(self, messages: List[Dict[str, Any]]) -> int:
+        """Reply budget for a provider call, sized to that model.
+
+        `sampling.max_new_tokens` used to be the only source and its default was
+        written for Dizel's 2k window, so every provider model stopped at the
+        same number mid-reply. 0 now means "size it to the model"; a positive
+        value is an explicit ceiling, still bounded by what the model can emit.
+        """
+        from .token_budget import adaptive_output_budget
+
+        prompt_chars = 0
+        for message in messages:
+            content = message.get("content")
+            if isinstance(content, str):
+                prompt_chars += len(content)
+        auto = adaptive_output_budget(
+            int(self.effective_ctx_len or 0),
+            self._provider_slug,
+            max(0, prompt_chars // 4),
+        )
+        user = int(getattr(self, "max_new_tokens", 0) or 0)
+        return max(64, min(user, auto) if user > 0 else auto)
 
     def _generate_via_api(
         self,
@@ -879,6 +1165,11 @@ class ChatManager:
     ) -> None:
         """Background thread: stream from an external API provider."""
         full_response: List[str] = []
+        # Kept for the saved transcript, never for the provider: a reopened chat
+        # should show the same thought blocks it showed live.
+        thinking_parts: List[str] = []
+        thinking_started = 0.0
+        thinking_ms = 0
         stopped = False
 
         def finish_stopped() -> None:
@@ -887,6 +1178,8 @@ class ChatManager:
             partial = "".join(full_response)
             if partial:
                 self._commit_reply(partial, continuation)
+            with self._backend_lock:
+                self._is_generating = False
             on_done(partial)
 
         try:
@@ -911,32 +1204,58 @@ class ChatManager:
             api_cfg = self._cfg.get("api_router", {})
             if self._provider_slug == "ollama":
                 kwargs["ollama_url"] = api_cfg.get("ollama_url", "http://localhost:11434")
+                # Absent means "let the model decide": a reasoning model thinks
+                # and the Thought UI shows it. Set ollama_think false to force
+                # it off (useful when a small token budget starves the answer).
+                think = api_cfg.get("ollama_think")
+                if getattr(self, "_retry_no_think", False):
+                    think = False
+                    self._retry_no_think = False
+                if think is not None:
+                    kwargs["think"] = bool(think)
             elif self._provider_slug == "azure":
                 kwargs["azure_resource"] = api_cfg.get("azure_resource", "")
                 kwargs["azure_deployment"] = api_cfg.get("azure_deployment", "")
 
             token_count = 0
-            for kind, piece in self._api_provider.stream_events(
-                messages=messages,
-                model=self._api_model,
-                key=self._api_key,
-                temperature=self.temperature,
-                max_tokens=self.max_new_tokens,
-                **kwargs,
-            ):
+            max_tokens = self._api_output_budget(messages)
+            print(
+                f"[budget] provider={self._provider_slug} model={self._api_model} "
+                f"window={self.effective_ctx_len} max_tokens={max_tokens}",
+                flush=True,
+            )
+            # Only strip when the tool protocol is actually in play; a chat
+            # about HTML should keep its literal `<tool>` examples.
+            from . import tools as _tool_registry
+
+            display = _ToolTextFilter() if _tool_registry.is_enabled() else None
+            for kind, piece in self._open_provider_stream(messages, kwargs, max_tokens):
                 if self._stop_requested:
                     stopped = True
                     break
                 if kind == "thinking":
-                    # Reasoning stays out of the reply text and out of history;
-                    # it is shown live and then discarded.
+                    # Reasoning stays out of the reply text; it is stored beside
+                    # it so a reopened session can rebuild the Thought block.
+                    if not thinking_started:
+                        thinking_started = time.monotonic()
+                    thinking_parts.append(piece)
                     if on_thinking is not None:
                         on_thinking(piece)
                     continue
+                if thinking_started and not thinking_ms:
+                    thinking_ms = max(1, int((time.monotonic() - thinking_started) * 1000))
                 full_response.append(piece)
-                on_token(piece)
+                # The transcript gets prose only; the raw text still feeds the
+                # tool parser through full_response.
+                visible = display.feed(piece) if display else piece
+                if visible:
+                    on_token(visible)
                 token_count += 1
 
+            if display:
+                tail = display.flush()
+                if tail:
+                    on_token(tail)
             if stopped:
                 finish_stopped()
                 return
@@ -944,18 +1263,32 @@ class ChatManager:
             print(f"[ChatManager] API stream done: {token_count} tokens, total_len={len(response_text)}", flush=True)
             if token_count > 0 and len(response_text) < 500:
                 print(f"[ChatManager]  full response={response_text!r}", flush=True)
-            self._commit_reply(response_text, continuation)
+            self._commit_reply(
+                response_text,
+                continuation,
+                thinking="".join(thinking_parts),
+                thinking_ms=thinking_ms,
+            )
+            # Release the generation slot before the callback. A tool round
+            # chains its follow-up send from inside on_done, and the guard
+            # would otherwise answer "Already generating" instead of continuing.
+            with self._backend_lock:
+                self._is_generating = False
             on_done(response_text)
 
         except (ConnectionError, RuntimeError, ImportError) as e:
             if self._stop_requested:
                 finish_stopped()
             else:
+                with self._backend_lock:
+                    self._is_generating = False
                 on_error(str(e))
         except Exception as e:
             if self._stop_requested:
                 finish_stopped()
             else:
+                with self._backend_lock:
+                    self._is_generating = False
                 on_error(f"API error: {e}")
         finally:
             with self._backend_lock:
@@ -975,6 +1308,7 @@ class ChatManager:
         backend=None,
         continuation: bool = False,
         display: Optional[Dict] = None,
+        eval_overrides: Optional[Dict] = None,
     ) -> None:
         """Background thread: runs generation and fires callbacks."""
         import time
@@ -1000,12 +1334,23 @@ class ChatManager:
 
             ctx = backend.context_length
 
+            # An evaluation runs a fixed protocol: a neutral system prompt,
+            # pinned sampling, no user history, and no writes to the chat
+            # transcript. That keeps scorecards comparable across checkpoints
+            # and app settings instead of scoring the active profile.
+            evaluation = eval_overrides is not None
+            system_text = (
+                str(eval_overrides.get("system_prompt") or "")
+                if evaluation
+                else self.system_content()
+            )
+
             # ── Step 1: Classify the task ────────────────────────────────
             has_tools = bool(attachments)
             task_type = classify_task(user_text, has_tools_active=has_tools)
 
             # ── Step 2: Add user turn to history ─────────────────────────
-            if not continuation:
+            if not continuation and not evaluation:
                 self._record_user_turn(
                     user_text, attachments=attachments, display=display
                 )
@@ -1018,15 +1363,20 @@ class ChatManager:
             max_ctx_tokens = budget_cfg.get("max_context_tokens", 10000)
             if ctx and ctx > 0:
                 max_ctx_tokens = min(int(max_ctx_tokens), max(int(ctx) - 100, 1))
-            trimmed_history, n_trimmed = trim_context_if_needed(
-                self.history, max_ctx_tokens,
-            )
+            if evaluation:
+                # Each case is a fresh turn: no transcript to trim or leak.
+                trimmed_history = [{"role": "user", "content": user_text}]
+                n_trimmed = 0
+            else:
+                trimmed_history, n_trimmed = trim_context_if_needed(
+                    self.history, max_ctx_tokens,
+                )
             # The drop is silent by nature — nothing in the reply says the model
             # never saw those turns. Publish the count so the UI can say it.
             self.last_trimmed = int(n_trimmed)
 
             # ── Step 4: Estimate token counts ────────────────────────────
-            ctx_text = self.system_content() + "".join([m["content"] for m in trimmed_history])
+            ctx_text = system_text + "".join([m["content"] for m in trimmed_history])
             context_tokens = backend.count_tokens(ctx_text)
             input_token_count = backend.count_tokens(user_text)
             
@@ -1082,62 +1432,79 @@ class ChatManager:
             else:
                 effective_max = min(effective_max, ctx_safe)
             effective_max = max(30, effective_max)
+            if evaluation:
+                # The fixed protocol pins the output ceiling; the provider
+                # path uses the same 256 tokens.
+                effective_max = max(1, int(eval_overrides.get("max_tokens") or 256))
+                self.last_budget = int(effective_max)
             print(f"[budget] user_max={user_max} -> effective_max={effective_max}", flush=True)
 
             # ── Step 6: Apply sampling overrides ─────────────────────────
             # The user's manual Settings values are authoritative once they
             # have customized them. Otherwise (flag False), profile sampling
             # takes priority and task sampling is the fallback.
-            if self._sampling_customized:
-                sampling = SamplingOverrides(
-                    temperature=self.temperature,
-                    top_k=self.top_k,
-                    top_p=self.top_p,
-                    repetition_penalty=self.repetition_penalty,
-                )
-            else:
-                if self._active_profile:
-                    sampling = self._active_profile.sampling
-                else:
-                    sampling = get_task_sampling(task_type)
-
+            # Captured unconditionally: the evaluation branch never edits
+            # these, and the finally block restores them either way.
             saved_temp   = self.temperature
             saved_top_k  = self.top_k
             saved_top_p  = self.top_p
             saved_rep    = self.repetition_penalty
+            if evaluation:
+                override = dict(eval_overrides.get("sampling") or {})
+                sampling_params = {
+                    "temperature": float(override.get("temperature", 0.2)),
+                    "top_k": int(override.get("top_k", 0)),
+                    "top_p": float(override.get("top_p", 1.0)),
+                    "repetition_penalty": float(
+                        override.get("repetition_penalty", 1.0)
+                    ),
+                }
+                print(f"[eval] fixed sampling {sampling_params}", flush=True)
+            else:
+                if self._sampling_customized:
+                    sampling = SamplingOverrides(
+                        temperature=self.temperature,
+                        top_k=self.top_k,
+                        top_p=self.top_p,
+                        repetition_penalty=self.repetition_penalty,
+                    )
+                else:
+                    if self._active_profile:
+                        sampling = self._active_profile.sampling
+                    else:
+                        sampling = get_task_sampling(task_type)
 
-            self.temperature        = sampling.temperature
-            self.top_k              = sampling.top_k
-            self.top_p              = sampling.top_p
-            self.repetition_penalty = sampling.repetition_penalty
+                self.temperature        = sampling.temperature
+                self.top_k              = sampling.top_k
+                self.top_p              = sampling.top_p
+                self.repetition_penalty = sampling.repetition_penalty
 
-            print(f"[sampling] user_customized={self._sampling_customized} temp={self.temperature} top_k={self.top_k} top_p={self.top_p} rep={self.repetition_penalty}", flush=True)
+                print(f"[sampling] user_customized={self._sampling_customized} temp={self.temperature} top_k={self.top_k} top_p={self.top_p} rep={self.repetition_penalty}", flush=True)
 
-            # ── Step 7: Log the decision ─────────────────────────────────
-            profile_label = self._active_profile.label if self._active_profile else "default"
-            log_budget_decision(
-                task_type=task_type,
-                budget=effective_max,
-                context_tokens=context_tokens,
-                model_ctx_length=ctx,
-                verbosity=verbosity,
-                trimmed_msgs=n_trimmed,
-                sampling=sampling,
-            )
-            print(f"[budget] profile={profile_label}", flush=True)
+                # ── Step 7: Log the decision ─────────────────────────────
+                profile_label = self._active_profile.label if self._active_profile else "default"
+                log_budget_decision(
+                    task_type=task_type,
+                    budget=effective_max,
+                    context_tokens=context_tokens,
+                    model_ctx_length=ctx,
+                    verbosity=verbosity,
+                    trimmed_msgs=n_trimmed,
+                    sampling=sampling,
+                )
+                print(f"[budget] profile={profile_label}", flush=True)
+
+                sampling_params = {
+                    "temperature": self.temperature,
+                    "top_k": self.top_k,
+                    "top_p": self.top_p,
+                    "repetition_penalty": self.repetition_penalty,
+                }
 
             # ── Step 8: Delegate to ModelBackend ─────────────────────────
-            
-            sampling_params = {
-                "temperature": self.temperature,
-                "top_k": self.top_k,
-                "top_p": self.top_p,
-                "repetition_penalty": self.repetition_penalty,
-            }
-            
             full_response = backend.generate(
                 messages=trimmed_history,
-                system_prompt=self.system_content(),
+                system_prompt=system_text,
                 sampling_params=sampling_params,
                 max_tokens=effective_max,
                 on_token=on_token
@@ -1148,12 +1515,15 @@ class ChatManager:
             else:
                 print("[ChatManager] Response was EMPTY", flush=True)
 
-            # Handle empty responses (model hit end token immediately)
-            if not full_response:
+            # Handle empty responses (model hit end token immediately). An
+            # evaluation keeps the empty string so the stored case shows what
+            # the model actually produced instead of a canned explanation.
+            if not full_response and not evaluation:
                 full_response = "(The model produced an empty response. Try rephrasing your question or adjusting sampling settings.)"
 
             # Append assistant turn to history
-            self._commit_reply(full_response, continuation)
+            if not evaluation:
+                self._commit_reply(full_response, continuation)
 
             on_done(full_response)
 
@@ -1192,6 +1562,10 @@ class ChatManager:
         on_thinking: Optional[Callable[[str], None]] = None,
         continuation: bool = False,
         display: Optional[Dict] = None,
+        tool_context: Optional[Dict] = None,
+        delegate: Optional[Callable[[Dict], str]] = None,
+        allow_command: bool = False,
+        system_addendum: Optional[str] = None,
     ) -> None:
         """Answer a prompt, running any tools the model asks for on the way.
 
@@ -1222,13 +1596,31 @@ class ChatManager:
         execute = tool_registry.execute
         parse_calls = tool_registry.parse_calls
 
-        original = self.system_prompt
+        original = getattr(self, "_base_system_prompt", self.system_prompt) or self.system_prompt
+        self._base_system_prompt = original
+        # An Agent run needs one or two sentences of context, not a second
+        # scripted brief. Keep it out of the transcript, and restore the base
+        # prompt on every exit path just like the tool block itself.
+        addendum = (system_addendum or "").strip()
+        composed = (original or "").strip()
+        if addendum:
+            composed = (composed + "\n\n" + addendum).strip()
         self.system_prompt = (
-            (original or "")
+            composed
             + "\n\n"
-            + tool_registry.prompt_block(allow_writes=approve_tool is not None)
+            + tool_registry.prompt_block(
+                allow_writes=approve_tool is not None,
+                allow_delegate=delegate is not None,
+                allow_command=allow_command,
+            )
         )
-        state = {"round": 0, "done": False, "plan_approved": False}
+        state = {
+            "round": 0,
+            "done": False,
+            "plan_approved": False,
+            "retry_used": False,
+            "pending": None,
+        }
 
         def restore() -> None:
             self.system_prompt = original
@@ -1236,6 +1628,36 @@ class ChatManager:
         def fail(message: str) -> None:
             if state["done"]:
                 return
+            # A small reasoning model can spend a whole round on thinking after
+            # a tool returned an error, emitting no answer and no tool call.
+            # That used to abort the task right where it needed to recover.
+            # One retry without the reasoning channel is usually enough.
+            if (
+                not state["retry_used"]
+                and self._provider_slug == "ollama"
+                and "spent the whole reply on reasoning" in str(message)
+                and state["pending"] is not None
+            ):
+                state["retry_used"] = True
+                self._retry_no_think = True
+                prompt, attachments, display_pending = state["pending"]
+                try:
+                    # The failed send recorded the user turn already; don't
+                    # duplicate it in the saved transcript.
+                    self.send_message(
+                        prompt,
+                        attachments,
+                        on_token,
+                        round_done,
+                        fail,
+                        verbosity,
+                        on_thinking=on_thinking,
+                        continuation=True,
+                        display=display_pending,
+                    )
+                    return
+                except Exception as error:
+                    message = f"Tool round failed: {error}"
             state["done"] = True
             restore()
             on_error(message)
@@ -1270,7 +1692,12 @@ class ChatManager:
                         on_tool_start(call)
                     except Exception:
                         pass
-                outcome = execute(call, approve=approve_tool)
+                outcome = execute(
+                    call,
+                    approve=approve_tool,
+                    delegate=delegate,
+                    context=tool_context,
+                )
                 outcomes.append(outcome)
                 if on_tool is not None:
                     try:
@@ -1285,20 +1712,27 @@ class ChatManager:
                 state["plan_approved"] = True
 
             try:
-                self.send_message(
+                state["pending"] = (
                     "Tool output://n//n"
                     + "\n\n".join(results)
                     + "\n\nContinue and answer the original question.",
+                    [],
+                    None,
+                )
+                self.send_message(
+                    state["pending"][0],
                     [],
                     on_token,
                     round_done,
                     fail,
                     verbosity,
+                    on_thinking=on_thinking,
                 )
             except Exception as error:
                 fail(f"Tool round failed: {error}")
 
         try:
+            state["pending"] = (user_text, attachments, display)
             self.send_message(
                 user_text,
                 attachments,
@@ -1306,6 +1740,7 @@ class ChatManager:
                 round_done,
                 fail,
                 verbosity,
+                on_thinking=on_thinking,
                 display=display,
             )
         except Exception as error:

@@ -61,11 +61,26 @@ class MoEFFN(nn.Module):
         d_model = int(cfg.d_model)
         self.num_experts = int(getattr(cfg, "num_experts", 1))
         self.top_k = int(getattr(cfg, "top_k", 2))
+        self.shared_expert_intermediate_size = int(
+            getattr(cfg, "shared_expert_intermediate_size", 0) or 0
+        )
+        self.norm_topk_prob = bool(getattr(cfg, "norm_topk_prob", True))
+        default_alpha = 0.0 if self.norm_topk_prob else 1.0
+        self.routing_unnorm_alpha = float(
+            getattr(cfg, "routing_unnorm_alpha", default_alpha)
+        )
+        if not self.norm_topk_prob:
+            self.routing_unnorm_alpha = 1.0
         if self.num_experts < 1:
             raise ValueError(f"num_experts must be >= 1, got {self.num_experts}")
         if not 1 <= self.top_k <= self.num_experts:
             raise ValueError(
                 f"top_k must be in [1, {self.num_experts}], got {self.top_k}"
+            )
+        if self.shared_expert_intermediate_size < 0:
+            raise ValueError(
+                "shared_expert_intermediate_size must be >= 0, got "
+                f"{self.shared_expert_intermediate_size}"
             )
 
         self.router = nn.Linear(d_model, self.num_experts, bias=False)
@@ -82,6 +97,43 @@ class MoEFFN(nn.Module):
             [SwiGLUMLP(cfg) for _ in range(self.num_experts)]
         )
 
+        # Optional Qwen2-MoE gated shared expert:
+        #   y_shared = sigmoid(shared_expert_gate(x)) * shared_expert(x)
+        if self.shared_expert_intermediate_size > 0:
+            self.shared_expert = SwiGLUMLP(
+                cfg, intermediate_size=self.shared_expert_intermediate_size
+            )
+            self.shared_expert_gate = nn.Linear(d_model, 1, bias=False)
+            nn.init.normal_(
+                self.shared_expert_gate.weight,
+                mean=0.0,
+                std=float(getattr(cfg, "router_init_std", 0.02)),
+            )
+            self.shared_expert_gate._skip_weight_init = True
+        else:
+            self.shared_expert = None
+            self.shared_expert_gate = None
+
+        self._last_shared_gate_mean = None
+        self._last_shared_out_ratio = None
+
+    def effective_routing_alpha(self) -> float:
+        """Return effective interpolation factor in [0, 1] (0=norm, 1=unnorm)."""
+        if not self.norm_topk_prob:
+            return 1.0
+        return min(max(float(self.routing_unnorm_alpha), 0.0), 1.0)
+
+    def set_routing_alpha(self, alpha: float) -> float:
+        """Set routing interpolation factor alpha in [0, 1].
+
+        When alpha reaches 1.0, switches ``norm_topk_prob`` to False so the
+        block runs exact Qwen2-MoE unnormalized top-k routing.
+        """
+        a = min(max(float(alpha), 0.0), 1.0)
+        self.routing_unnorm_alpha = a
+        self.norm_topk_prob = a < 1.0
+        return a
+
     def forward(self, x: torch.Tensor, return_router_logits: bool = False):
         original_shape = x.shape
         flat_x = x.reshape(-1, original_shape[-1])
@@ -89,9 +141,16 @@ class MoEFFN(nn.Module):
         router_logits = _router_logits(flat_x, self.router.weight)
         probs = F.softmax(router_logits, dim=-1)
         topk_weights, topk_indices = torch.topk(probs, self.top_k, dim=-1)
-        topk_weights = topk_weights / topk_weights.sum(
-            dim=-1, keepdim=True
-        ).clamp_min(1e-9)
+        alpha = self.effective_routing_alpha()
+        if alpha <= 0.0:
+            topk_weights = topk_weights / topk_weights.sum(
+                dim=-1, keepdim=True
+            ).clamp_min(1e-9)
+        elif alpha < 1.0:
+            # Smooth interpolation: w_i(alpha) = (p_i / S) * S^alpha = p_i * S^(alpha - 1)
+            s = topk_weights.sum(dim=-1, keepdim=True).clamp_min(1e-9)
+            topk_weights = topk_weights * s.pow(alpha - 1.0)
+        # else alpha >= 1.0: pure unnormalized Qwen2-MoE routing (w_i = p_i)
 
         # Dropless dispatch: each token is processed by exactly top_k experts.
         output = torch.zeros_like(flat_x)
@@ -108,13 +167,35 @@ class MoEFFN(nn.Module):
             contribution = (expert_out * scale.unsqueeze(-1)).to(output.dtype)
             output.index_add_(0, token_idx, contribution)
 
+        if self.shared_expert is not None:
+            shared_gate = torch.sigmoid(
+                _router_logits(flat_x, self.shared_expert_gate.weight)
+            )
+            shared_out = self.shared_expert(flat_x)
+            shared_contrib = (
+                shared_out * shared_gate.to(shared_out.dtype)
+            ).to(output.dtype)
+            if return_router_logits:
+                with torch.no_grad():
+                    self._last_shared_gate_mean = shared_gate.detach().float().mean()
+                    routed_norm = output.detach().float().norm().clamp_min(1e-8)
+                    shared_norm = shared_contrib.detach().float().norm()
+                    self._last_shared_out_ratio = shared_norm / routed_norm
+            output = output + shared_contrib
+
         output = output.reshape(original_shape)
         if return_router_logits:
             return output, router_logits
         return output
 
     def extra_repr(self) -> str:
-        return f"num_experts={self.num_experts}, top_k={self.top_k}"
+        parts = [f"num_experts={self.num_experts}", f"top_k={self.top_k}"]
+        if self.shared_expert_intermediate_size > 0:
+            parts.append(f"shared_ffn={self.shared_expert_intermediate_size}")
+        alpha = self.effective_routing_alpha()
+        if alpha > 0.0:
+            parts.append(f"unnorm_alpha={alpha:.3f}")
+        return ", ".join(parts)
 
 
 def load_balancing_loss(
@@ -161,7 +242,7 @@ def router_stats(router_logits: torch.Tensor, top_k: int) -> dict:
     probs = F.softmax(router_logits.float(), dim=-1)
     num_experts = probs.size(-1)
     k = min(int(top_k), num_experts)
-    topk_indices = torch.topk(probs, k=k, dim=-1).indices
+    topk_vals, topk_indices = torch.topk(probs, k=k, dim=-1)
 
     expert_counts = torch.bincount(
         topk_indices.reshape(-1), minlength=num_experts
@@ -177,12 +258,14 @@ def router_stats(router_logits: torch.Tensor, top_k: int) -> dict:
     entropy = -(
         probs.clamp_min(1e-9).log() * probs
     ).sum(dim=-1).mean()
+    topk_mass_mean = topk_vals.sum(dim=-1).mean()
 
     return {
         "expert_counts": expert_counts,
         "top1_counts": top1_counts,
         "top2_counts": top2_counts,
         "router_entropy": entropy,
+        "topk_mass_mean": topk_mass_mean,
         "num_tokens": int(probs.size(0)),
     }
 

@@ -123,6 +123,26 @@ def _change(project_root: PathLike = None, staged: bool = False) -> Dict[str, An
     }
 
 
+def repo_status(project_root: PathLike = None) -> Dict[str, Any]:
+    """The checkout's branch and changed files, without building a diff."""
+    top, error = _top(project_root)
+    if top is None:
+        return {
+            "available": False,
+            "branch": "",
+            "root": "",
+            "files": [],
+            "error": error,
+        }
+    return {
+        "available": True,
+        "branch": _branch(top),
+        "root": str(top),
+        "files": _files(top),
+        "error": "",
+    }
+
+
 def working_diff(project_root: PathLike = None) -> Dict[str, Any]:
     return _change(project_root, staged=False)
 

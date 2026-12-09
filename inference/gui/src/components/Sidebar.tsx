@@ -13,6 +13,7 @@ import type { MaskIconName } from "./MaskIcon";
 import { Picker } from "./Picker";
 import { SessionRow } from "./SessionRow";
 import { Skeleton } from "./Skeleton";
+import { useAgent } from "../store/agentStore";
 import { useChat } from "../store/chatStore";
 import { useUpdates } from "../hooks/useUpdates";
 import type { WorkspaceView } from "../types";
@@ -35,6 +36,9 @@ export function Sidebar() {
   const collapsed = useChat((s) => s.sidebarCollapsed);
   const toggleSidebar = useChat((s) => s.toggleSidebar);
   const newChat = useChat((s) => s.newChat);
+  const setSurface = useChat((s) => s.setSurface);
+  const surface = useChat((s) => s.surface);
+  const newTask = useAgent((s) => s.newTask);
   const sessions = useChat((s) => s.sessions);
   const sessionId = useChat((s) => s.sessionId);
   const username = useChat((s) => s.username);
@@ -123,13 +127,26 @@ export function Sidebar() {
       </div>
 
       <nav className="sb-nav">
-        <button className="nav-item" onClick={newChat} title="New chat">
+        <button
+          className="nav-item"
+          onClick={() => {
+            if (surface === "agent") {
+              newTask();
+              return;
+            }
+            setSurface("chat");
+            newChat();
+          }}
+          title={surface === "agent" ? "New Task" : "New Chat"}
+        >
           <MaskIcon name="edit-3" size={20} />
-          <span className="nav-label">New chat</span>
+          <span className="nav-label">{surface === "agent" ? "New Task" : "New Chat"}</span>
         </button>
 
         <button
           className={workspaceView === "Chats" ? "nav-item is-active" : "nav-item"}
+          // The list is a browser, not a surface: opening it from the Agent tab
+          // must not drop you into Chat (which also lost the wide column).
           onClick={() => openWorkspace("Chats")}
           title="Chats"
         >
@@ -162,6 +179,7 @@ export function Sidebar() {
               }
               onClick={() => {
                 setMenuOpen(false);
+                setSurface("chat");
                 openWorkspace(item.view);
               }}
             >

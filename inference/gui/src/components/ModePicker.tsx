@@ -7,6 +7,7 @@ import { createPortal } from "react-dom";
 
 import { Icon } from "./Icon";
 import type { IconName } from "./Icon";
+import { usePresence } from "../hooks/usePresence";
 import { Picker } from "./Picker";
 import {
   FAST_SPEEDS,
@@ -59,7 +60,6 @@ export function ModePicker({
   const [speedPreview, setSpeedPreview] = useState<FastSpeed>(speed);
   const [dragging, setDragging] = useState(false);
   const [speedDragging, setSpeedDragging] = useState(false);
-  const [position, setPosition] = useState({ top: 0, left: 0 });
   const arrowRef = useRef<HTMLButtonElement>(null);
   const rowRef = useRef<HTMLButtonElement>(null);
   const fastArrowRef = useRef<HTMLButtonElement>(null);
@@ -68,6 +68,10 @@ export function ModePicker({
   const speedScaleRef = useRef<HTMLDivElement>(null);
   const closeTimer = useRef<number | null>(null);
   const pinnedRef = useRef(false);
+  const lastEffortPosition = useRef({ top: 0, left: 0 });
+  const lastSpeedPosition = useRef({ top: 0, left: 0 });
+  const effortPresence = usePresence<HTMLDivElement>(open && panel === "effort", { enterMs: 180, exitMs: 190 });
+  const speedPresence = usePresence<HTMLDivElement>(open && panel === "speed", { enterMs: 180, exitMs: 190 });
 
   const clearClose = () => {
     if (closeTimer.current !== null) {
@@ -100,7 +104,9 @@ export function ModePicker({
         ? rect.right + 8
         : Math.max(12, rect.left - width - 8);
     const top = Math.max(12, Math.min(rect.top - 8, window.innerHeight - height));
-    setPosition({ top, left });
+    const nextPosition = { top, left };
+    if (which === "effort") lastEffortPosition.current = nextPosition;
+    else lastSpeedPosition.current = nextPosition;
     setPanel(which);
   };
   const closePanel = () => {
@@ -283,13 +289,14 @@ export function ModePicker({
         })}
       </Picker>
 
-      {open &&
-        panel === "effort" &&
+      {effortPresence.mounted &&
         createPortal(
           <div
+            {...effortPresence.presenceProps}
+            ref={effortPresence.ref}
             className="effort-panel"
             data-picker-keep-open=""
-            style={{ top: position.top, left: position.left }}
+            style={lastEffortPosition.current}
             role="group"
             aria-label="Thinking effort"
             onMouseEnter={clearClose}
@@ -408,13 +415,14 @@ export function ModePicker({
           document.body,
         )}
 
-      {open &&
-        panel === "speed" &&
+      {speedPresence.mounted &&
         createPortal(
           <div
+            {...speedPresence.presenceProps}
+            ref={speedPresence.ref}
             className="effort-panel speed-panel"
             data-picker-keep-open=""
-            style={{ top: position.top, left: position.left }}
+            style={lastSpeedPosition.current}
             role="group"
             aria-label="Fast speed"
             onMouseEnter={clearClose}

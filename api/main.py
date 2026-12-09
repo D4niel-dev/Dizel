@@ -23,6 +23,7 @@ if _PROJ_ROOT not in sys.path:
     sys.path.insert(0, _PROJ_ROOT)
 
 from api.routes import (  # noqa: E402
+    agent,
     chat,
     config,
     feedback,
@@ -52,7 +53,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins(),
     allow_credentials=False,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "X-Dizel-Token"],
 )
 app.add_middleware(TokenAuthMiddleware)
@@ -61,6 +62,7 @@ app.include_router(health.router, prefix="/api", tags=["health"])
 app.include_router(config.router, prefix="/api", tags=["config"])
 app.include_router(session.router, prefix="/api", tags=["session"])
 app.include_router(chat.router, prefix="/api", tags=["chat"])
+app.include_router(agent.router, prefix="/api", tags=["agent"])
 app.include_router(mcp.router, prefix="/api", tags=["mcp"])
 app.include_router(models.router, prefix="/api", tags=["models"])
 app.include_router(nova.router, prefix="/api", tags=["nova"])
@@ -98,8 +100,11 @@ def _start_mcp() -> None:
 
 @app.on_event("shutdown")
 def _stop_mcp() -> None:
+    from dizel_core import preview, terminal
     from dizel_core.mcp.manager import get_manager
 
+    preview.reset()
+    terminal.reset()
     get_manager().shutdown()
 
 

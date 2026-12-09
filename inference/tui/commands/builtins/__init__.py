@@ -26,6 +26,7 @@ from .diff import DiffCommand
 from .macro import MacroCommand
 from .update_cmd import CheckUpdateCommand, UpdateCommand
 from .debug import DebugCommand
+from .sub import SubCommand
 from .doctor import DoctorCommand
 from .scorecard import ScorecardCommand
 from .cost import CostCommand
@@ -66,6 +67,7 @@ def register_builtins():
     registry.register(UpdateCommand())
     registry.register(CheckUpdateCommand())
     registry.register(DebugCommand())
+    registry.register(SubCommand())
     registry.register(DoctorCommand())
     registry.register(ScorecardCommand())
     registry.register(CostCommand())

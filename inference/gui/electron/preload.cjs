@@ -8,7 +8,7 @@ const { contextBridge, ipcRenderer, webFrame, webUtils } = require("electron");
 contextBridge.exposeInMainWorld("dizel", {
   platform: process.platform,
 
-  /** @returns {Promise<{port: number, token: string} | null>} */
+  /** @returns {Promise<{info: {port: number, token: string} | null, error: string}>} */
   getSidecar: () => ipcRenderer.invoke("sidecar:info"),
 
   /** @param {(info: {port: number, token: string}) => void} cb */
@@ -52,6 +52,7 @@ contextBridge.exposeInMainWorld("dizel", {
   },
 
   openExternal: (url) => ipcRenderer.invoke("app:open-external", url),
+  openInEditor: (target) => ipcRenderer.invoke("app:open-in-editor", target),
 
   updates: {
     getState: () => ipcRenderer.invoke("update:status"),
@@ -74,6 +75,8 @@ contextBridge.exposeInMainWorld("dizel", {
   pickFiles: (kind) => ipcRenderer.invoke("dialog:pick-files", kind),
 
   pickFolder: () => ipcRenderer.invoke("dialog:pick-folder"),
+
+  pickDirectory: () => ipcRenderer.invoke("dialog:pick-directory"),
 
   saveJson: (defaultName, json) =>
     ipcRenderer.invoke("dialog:save-json", { defaultName, json }),
@@ -107,6 +110,26 @@ contextBridge.exposeInMainWorld("dizel", {
 
   /** @returns {Promise<{ok: boolean, content?: string, size?: number, truncated?: boolean, error?: string}>} */
   readTextFile: (filePath) => ipcRenderer.invoke("fs:read-text", filePath),
+
+  /** One folder level for the Agent workbench, bounded to the workspace root. */
+  listDirectory: (path, root) => ipcRenderer.invoke("fs:list-dir", { path, root }),
+
+  terminal: {
+    start: (options) => ipcRenderer.invoke("terminal:start", options),
+    stop: (id) => ipcRenderer.invoke("terminal:stop", id),
+    /** @param {(event: {id: string, stream: "stdout" | "stderr", text: string}) => void} cb */
+    onData: (cb) => {
+      const handler = (_event, payload) => cb(payload);
+      ipcRenderer.on("terminal:data", handler);
+      return () => ipcRenderer.removeListener("terminal:data", handler);
+    },
+    /** @param {(event: {id: string, code: number | null}) => void} cb */
+    onExit: (cb) => {
+      const handler = (_event, payload) => cb(payload);
+      ipcRenderer.on("terminal:exit", handler);
+      return () => ipcRenderer.removeListener("terminal:exit", handler);
+    },
+  },
   /** Image bytes as a data URL, for thumbnails. */
   readDataUrl: (filePath) => ipcRenderer.invoke("fs:data-url", filePath),
   revealInFolder: (filePath) => ipcRenderer.invoke("fs:reveal", filePath),
@@ -117,4 +140,7 @@ contextBridge.exposeInMainWorld("dizel", {
 
   /** Font scale is real browser zoom, not a CSS transform. */
   setZoom: (factor) => webFrame.setZoomFactor(factor),
+  ...(process.env.DIZEL_SHOT
+    ? { smokeNativeEnter: () => ipcRenderer.invoke("smoke:native-enter") }
+    : {}),
 });

@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, type HTMLAttributes, type Ref } from "react";
 
 import { matchPositions } from "../services/commands";
 import type { CommandEntry, CommandGroup } from "../services/commands";
@@ -10,6 +10,10 @@ interface CommandDrawerProps {
   count: number;
   onHover: (index: number) => void;
   onPick: (entry: CommandEntry) => void;
+  rootRef?: Ref<HTMLDivElement>;
+  presenceProps?: HTMLAttributes<HTMLDivElement>;
+  /** The Agent only offers prompt skills, so its labels should say so. */
+  scope?: "all" | "skills";
 }
 
 /**
@@ -24,6 +28,9 @@ export function CommandDrawer({
   count,
   onHover,
   onPick,
+  rootRef,
+  presenceProps,
+  scope = "all",
 }: CommandDrawerProps) {
   const listRef = useRef<HTMLDivElement | null>(null);
 
@@ -40,11 +47,19 @@ export function CommandDrawer({
   let index = -1;
 
   return (
-    <div className="command-drawer" id="command-drawer" aria-label="Slash commands">
+    <div
+      {...presenceProps}
+      ref={rootRef}
+      className="command-drawer"
+      id="command-drawer"
+      aria-label={scope === "skills" ? "Prompt skills" : "Slash commands"}
+    >
       <div className="command-drawer-head">
-        <span className="command-drawer-title">Commands</span>
+        <span className="command-drawer-title">
+          {scope === "skills" ? "Skills" : "Commands"}
+        </span>
         <span className="command-drawer-count">
-          {count} {count === 1 ? "command" : "commands"}
+          {count} {scope === "skills" ? (count === 1 ? "skill" : "skills") : count === 1 ? "command" : "commands"}
         </span>
       </div>
 
@@ -118,7 +133,7 @@ export function CommandDrawer({
           <kbd>tab</kbd> complete
         </span>
         <span>
-          <kbd>enter</kbd> run
+          <kbd>enter</kbd> {scope === "skills" ? "attach" : "run"}
         </span>
         <span className="command-foot-last">
           <kbd>esc</kbd> close

@@ -7,13 +7,17 @@ blocked and a text model with a promising name was let through.
 
 from __future__ import annotations
 
+import threading
+import time
 import unittest
 
+from dizel_core import chat_manager, providers
 from dizel_core.chat_manager import ChatManager
 from dizel_core.providers import (
     OllamaProvider,
     probe_vision,
     resolve_vision,
+    resolve_vision_state,
 )
 
 
@@ -88,56 +92,197 @@ class ResolveVisionTests(unittest.TestCase):
         self.assertIs(resolve_vision("ollama", "qwen2.5:7b", True), True)
 
 
-class _CountingProvider:
-    """Stands in for OllamaProvider; counts how often it is asked."""
+class ResolveVisionStateTests(unittest.TestCase):
+    def test_confirmed_answer_wins(self):
+        self.assertEqual(
+            resolve_vision_state("custom", "unknown-model", cached=False),
+            (False, "confirmed"),
+        )
+        self.assertEqual(
+            resolve_vision_state("custom", "gpt-4o", cached=True),
+            (True, "confirmed"),
+        )
 
-    def __init__(self, capabilities):
-        self.capabilities = capabilities
-        self.calls = 0
+    def test_probing_keeps_heuristic_gate(self):
+        self.assertEqual(
+            resolve_vision_state("custom", "gpt-4o", probing=True),
+            (True, "probing"),
+        )
 
-    def show_model(self, _model):
-        self.calls += 1
-        return self.capabilities
+    def test_unknown_uses_heuristic(self):
+        self.assertEqual(resolve_vision_state("custom", "gpt-4o"), (True, "heuristic"))
+        self.assertEqual(resolve_vision_state("custom", "plain-model"), (False, "heuristic"))
+
+    def test_compatibility_wrapper_remains_boolean(self):
+        self.assertIs(resolve_vision("custom", "gpt-4o", cached=False), False)
+        self.assertIs(resolve_vision("custom", "gpt-4o"), True)
 
 
-class ManagerCacheTests(unittest.TestCase):
-    def _manager(self, provider, model="llava"):
-        manager = ChatManager.__new__(ChatManager)
-        manager._provider_slug = "ollama"
-        manager._api_model = model
-        manager._api_provider = provider
-        manager._vision_flags = {}
-        return manager
+def _bare_manager(model="gpt-4o"):
+    manager = chat_manager.ChatManager.__new__(chat_manager.ChatManager)
+    manager._provider_slug = "custom"
+    manager._api_model = model
+    manager._api_provider = object()
+    manager._vision_flags = {}
+    # model_info() reads the per-model metadata cache; a bare manager built
+    # with __new__ must carry it or every probe path raises AttributeError.
+    manager._model_meta = {}
+    manager._vision_unknown = set()
+    manager._vision_lock = threading.Lock()
+    manager._vision_generation = 0
+    manager._vision_inflight = None
+    manager._vision_probe_seq = 0
+    manager.VISION_PROBE_TIMEOUT = 0.05
+    return manager
 
-    def test_model_info_reads_the_cached_answer(self):
-        provider = _CountingProvider(["completion", "vision"])
-        manager = self._manager(provider)
 
-        manager._probe_vision()
-        self.assertEqual(provider.calls, 1)
+def _wait_for(predicate, timeout=1.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.005)
+    raise AssertionError("condition did not become true")
 
-        # Status polls hit model_info repeatedly; none of them may re-probe.
-        self.assertIs(manager.model_info["vision"], True)
-        self.assertIs(manager.model_info["vision"], True)
-        self.assertEqual(provider.calls, 1)
 
-    def test_an_unknown_answer_leaves_the_cache_empty(self):
-        provider = _CountingProvider(None)
-        manager = self._manager(provider)
+def test_vision_probe_is_single_flight(monkeypatch):
+    entered = threading.Event()
+    release = threading.Event()
+    calls = []
 
-        manager._probe_vision()
-        self.assertEqual(manager._vision_flags, {})
-        # Falls back to the regex, which knows `llava`.
-        self.assertIs(manager.model_info["vision"], True)
+    def probe(_provider, _model):
+        calls.append(1)
+        entered.set()
+        release.wait(1)
+        return {"vision": True}
 
-    def test_local_provider_never_probes(self):
-        provider = _CountingProvider(["vision"])
-        manager = self._manager(provider)
-        manager._provider_slug = "local"
+    # The worker calls probe_model; probe_vision is one input to it now.
+    monkeypatch.setattr(providers, "probe_model", probe)
+    manager = _bare_manager()
+    manager._start_vision_probe()
+    manager._start_vision_probe()
+    assert entered.wait(1)
+    assert len(calls) == 1
+    assert manager.model_info["vision_state"] == "probing"
+    release.set()
+    _wait_for(lambda: manager.model_info["vision_state"] == "confirmed")
+    assert manager.model_info["vision"] is True
+    manager._start_vision_probe()
+    assert len(calls) == 1
 
-        manager._probe_vision()
-        self.assertEqual(provider.calls, 0)
-        self.assertEqual(manager._vision_flags, {})
+
+def test_unknown_vision_answer_becomes_heuristic(monkeypatch):
+    monkeypatch.setattr(providers, "probe_model", lambda _provider, _model: None)
+    manager = _bare_manager()
+    manager._start_vision_probe()
+    _wait_for(lambda: manager.model_info["vision_state"] == "heuristic")
+    assert manager.model_info["vision"] is True
+    assert manager._vision_unknown == {("custom", "gpt-4o")}
+
+
+def test_timed_out_vision_probe_falls_back_without_waiting_for_thread(monkeypatch):
+    release = threading.Event()
+
+    def probe(_provider, _model):
+        release.wait(1)
+        return {"vision": False}
+
+    monkeypatch.setattr(providers, "probe_model", probe)
+    manager = _bare_manager()
+    started = time.monotonic()
+    manager._start_vision_probe()
+    assert time.monotonic() - started < 0.5
+    _wait_for(lambda: manager.model_info["vision_state"] == "heuristic")
+    assert manager.model_info["vision"] is True
+    assert not release.is_set()
+    release.set()
+
+
+def test_stale_vision_completion_cannot_overwrite_new_model(monkeypatch):
+    old_entered = threading.Event()
+    old_release = threading.Event()
+
+    def probe(_provider, model):
+        if model == "gpt-4o":
+            old_entered.set()
+            old_release.wait(1)
+            return {"vision": False}
+        return {"vision": True}
+
+    monkeypatch.setattr(providers, "probe_model", probe)
+    manager = _bare_manager()
+    manager._start_vision_probe()
+    assert old_entered.wait(1)
+    manager._api_model = "gpt-4.1"
+    manager._vision_generation += 1
+    manager._start_vision_probe()
+    _wait_for(lambda: manager.model_info["vision_state"] == "confirmed")
+    old_release.set()
+    time.sleep(0.03)
+    assert manager.model_info["vision"] is True
+    assert manager._vision_flags[("custom", "gpt-4.1")] is True
+    assert ("custom", "gpt-4o") not in manager._vision_flags
+
+
+def test_local_provider_never_probes(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        providers, "probe_model", lambda provider, model: calls.append((provider, model))
+    )
+    manager = _bare_manager()
+    manager._provider_slug = "local"
+    manager._start_vision_probe()
+    assert calls == []
+    assert manager._vision_flags == {}
+
+
+def test_ready_local_backend_reports_unsupported_vision(monkeypatch):
+    class Backend:
+        is_ready = True
+        model_info = {"ctx_len": 4096}
+
+    manager = _bare_manager()
+    manager._provider_slug = "local"
+    monkeypatch.setattr(manager, "_current_backend", lambda: Backend())
+    assert manager.model_info == {
+        "ctx_len": 4096,
+        "vision": False,
+        "vision_state": "unsupported",
+    }
+
+
+def test_status_reads_model_info_once(monkeypatch):
+    from api.services.chat_service import ChatService
+
+    class Manager:
+        active_provider_slug = "custom"
+        active_api_model = "gpt-4o"
+        is_ready = True
+        is_generating = False
+        effective_ctx_len = 8192
+
+        def __init__(self):
+            self.reads = 0
+
+        @property
+        def model_info(self):
+            self.reads += 1
+            if self.reads == 1:
+                return {"vision": True, "vision_state": "probing"}
+            return {"vision": False, "vision_state": "confirmed"}
+
+    manager = Manager()
+    monkeypatch.setattr(ChatService, "get_manager", lambda: manager)
+    monkeypatch.setattr(ChatService, "load_status", lambda: {"status": "idle"})
+    status = ChatService.get_status()
+    assert manager.reads == 1
+    assert status["model_info"] == {
+        "vision": True,
+        "vision_state": "probing",
+        "ctx_len": 8192,
+        "ctx_assumed": True,
+        "auto_output_tokens": 2048,
+    }
 
 
 if __name__ == "__main__":

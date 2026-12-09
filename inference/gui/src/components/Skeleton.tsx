@@ -1,3 +1,5 @@
+import { useReducedMotion } from "../hooks/useReducedMotion";
+
 interface SkeletonProps {
   width?: number | string;
   height?: number;
@@ -11,9 +13,10 @@ interface SkeletonProps {
  * than an empty shell.
  */
 export function Skeleton({ width = "100%", height = 12, radius = 4, className }: SkeletonProps) {
+  const reduced = useReducedMotion();
   return (
     <span
-      className={className ? `skel ${className}` : "skel"}
+      className={`skel${reduced ? " is-static" : ""}${className ? ` ${className}` : ""}`}
       style={{ width, height, borderRadius: radius }}
       aria-hidden="true"
     />

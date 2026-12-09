@@ -32,6 +32,7 @@ class ScoringMethod(str, Enum):
     CONTAINS     = "contains"
     SIMILARITY   = "similarity"     # fuzzy string similarity
     NUMERIC      = "numeric"        # within tolerance
+    MULTIPLE_CHOICE = "multiple_choice"  # announced letter, e.g. "B. 4"
     MANUAL       = "manual"         # human judgment
     CUSTOM       = "custom"         # custom scoring function
 

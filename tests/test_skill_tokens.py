@@ -82,11 +82,13 @@ def test_user_turn_without_display_stays_plain():
 
     chat._record_user_turn("hello", attachments=["pasted"])
 
-    assert chat.history[-1] == {
-        "role": "user",
-        "content": "hello",
-        "attachments": ["pasted"],
-    }
+    entry = chat.history[-1]
+    assert entry["role"] == "user"
+    assert entry["content"] == "hello"
+    assert entry["attachments"] == ["pasted"]
+    # The wall-clock stamp is transcript metadata, not part of the turn text.
+    assert isinstance(entry.get("at"), int)
+    assert "display" not in entry
 
 
 def test_api_messages_do_not_send_display_to_providers():

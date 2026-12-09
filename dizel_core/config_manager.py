@@ -50,6 +50,38 @@ def encrypt_key(plaintext: str) -> str:
         return "b64:" + base64.b64encode(plaintext.encode()).decode()
 
 
+def provider_key(config: Dict[str, Any], slug: str) -> str:
+    """The encrypted key stored for `slug`.
+
+    Keys used to live in a single `api_key` field for whichever provider was
+    active. Read the map first and fall back to that field so older settings
+    keep working without a migration pass.
+    """
+    api = config.get("api_router") or {}
+    keys = api.get("keys") or {}
+    stored = keys.get(slug) if isinstance(keys, dict) else None
+    if stored:
+        return str(stored)
+    if slug == api.get("provider"):
+        return str(api.get("api_key") or "")
+    return ""
+
+
+def remember_provider_key(config: Dict[str, Any], slug: str, encrypted: str) -> None:
+    """Store a key for `slug` and keep the legacy active-provider field in sync."""
+    api = config.setdefault("api_router", {})
+    keys = api.get("keys")
+    if not isinstance(keys, dict):
+        keys = {}
+        api["keys"] = keys
+    if encrypted:
+        keys[slug] = encrypted
+    else:
+        keys.pop(slug, None)
+    if slug == api.get("provider"):
+        api["api_key"] = encrypted
+
+
 def decrypt_key(ciphertext: str) -> str:
     """Decrypt an API key from settings.json."""
     if not ciphertext:
@@ -84,11 +116,17 @@ class ConfigManager:
             "top_k": 90,
             "top_p": 0.92,
             "repetition_penalty": 1.35,
-            "max_new_tokens": 200,
+            # 0 = size the reply to the model (see token_budget.adaptive_output_budget).
+            "max_new_tokens": 0,
         },
         "appearance": {
             "theme": "dark",
             "show_title_bar": False
+        },
+        "model_labels": {
+            # Off by default: the picker's compact names stay unchanged until
+            # the reader asks for training phase and checkpoint markers.
+            "show_details": False,
         },
         "user_profile": {
             "username": "User",
@@ -116,7 +154,10 @@ class ConfigManager:
         },
         "api_router": {
             "provider": "local",
+            # Legacy single-key field for the active provider. New writes also
+            # record the key under `keys[slug]`, which is what every reader uses.
             "api_key": "",
+            "keys": {},
             "model": "",
             "provider_limits": {},
             "ollama_url": "http://localhost:11434",
@@ -134,6 +175,7 @@ class ConfigManager:
         },
         "tools": {
             "always_allow_writes": False,
+            "compact": False,
         },
         "nova": {
             "model_size": "base",

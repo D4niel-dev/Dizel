@@ -683,6 +683,9 @@ ModalScreen {
 .tool-line { height: auto; }
 .tool-line:hover { background: $surface; }
 .tool-line:focus { background: $surface; }
+.subagent-line { height: auto; }
+.subagent-line:hover { background: $surface; }
+.subagent-line:focus { background: $surface; }
 
 /* Debug output is reference data, never transcript material. */
 .debug-card { width: 108; max-width: 96%; height: 80%; }

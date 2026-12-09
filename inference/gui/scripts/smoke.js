@@ -23,6 +23,15 @@ new Promise((resolve) => {
     }
   };
 
+  const checkAsync = async (name, fn) => {
+    try {
+      const value = await fn();
+      results.push({ name, ok: value === true || (value && value.ok === true), detail: value });
+    } catch (e) {
+      results.push({ name, ok: false, detail: String(e && e.message) });
+    }
+  };
+
   const waitFor = (fn, tries = 60) =>
     new Promise((done) => {
       const tick = () => {
@@ -39,6 +48,14 @@ new Promise((resolve) => {
     });
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const waitForClosed = (closed, selector) =>
+    waitFor(
+      () =>
+        store.getState()[closed] === false ||
+        store.getState()[closed] === null
+          ? !document.querySelector(selector)
+          : null,
+    );
 
   // run-smoke.cjs prepends capabilities.json as window.__CAPABILITY_MANIFEST.
   // Every desktop entry with a machine check must be findable here, or the
@@ -64,11 +81,65 @@ new Promise((resolve) => {
     if (!store || typeof store.getState !== "function") {
       return resolve(JSON.stringify({ fatal: "no store on window.__dizel" }));
     }
+
+    const phases = [store.getState().phase];
+    const unsubscribe = store.subscribe((state) => {
+      if (state.phase !== phases[phases.length - 1]) phases.push(state.phase);
+    });
+
+    await checkAsync("startup: shell composer accepts a draft before sidecar readiness", async () => {
+      const state = store.getState();
+      const textarea = document.querySelector(".composer textarea");
+      if (!textarea) return { ok: false, detail: "composer textarea missing" };
+      state.setDraft("draft before sidecar");
+      textarea.focus();
+      await waitFor(() => document.querySelector(".composer textarea")?.value === "draft before sidecar", 20);
+      return {
+        ok:
+          state.phase === "shell" &&
+          !state.booted &&
+          !textarea.disabled &&
+          textarea.value === "draft before sidecar",
+        phase: state.phase,
+        booted: state.booted,
+        disabled: textarea.disabled,
+      };
+    });
+
+    check("startup: send stays disabled before readiness", () => {
+      const state = store.getState();
+      const send = document.querySelector(".send-circle");
+      return {
+        ok:
+          state.phase === "shell" &&
+          state.status === null &&
+          send?.disabled === true,
+        phase: state.phase,
+        hasStatus: state.status !== null,
+        disabled: send?.disabled,
+      };
+    });
+    store.getState().setDraft("");
+
     // Wait for the model load to settle; the composer is disabled until it does.
     await waitFor(() => {
       const load = store.getState().status && store.getState().status.load;
       return load && load.status && load.status !== "loading" ? true : null;
     }, 80);
+
+    await checkAsync("startup: reaches connected then hydrated", async () => {
+      await waitFor(() => store.getState().phase === "hydrated", 50);
+      const state = store.getState();
+      return {
+        ok:
+          state.booted === true &&
+          state.phase === "hydrated" &&
+          phases.includes("connected"),
+        phase: state.phase,
+        phases,
+      };
+    });
+    unsubscribe();
 
     const api = store.getState();
 
@@ -96,6 +167,50 @@ new Promise((resolve) => {
       const missing = need.filter((k) => !(k in api));
       return { ok: missing.length === 0, missing, epoch: api.chatEpoch };
     });
+
+    await checkAsync("startup: recent chats derive from the session-list response", async () => {
+      const originalFetch = window.fetch;
+      const summaries = [
+        {
+          id: "synthetic-recent",
+          title: "Synthetic recent",
+          created: "2026-11-24T12:00:00",
+          preview: "Preview",
+          recent_summary: "Last assistant answer",
+          pinned: false,
+          archived: false,
+          tags: [],
+        },
+      ];
+      window.fetch = async (input, init) => {
+        if (String(input).endsWith("/session/list")) {
+          return new Response(JSON.stringify(summaries), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return originalFetch(input, init);
+      };
+      let derivedRecent;
+      try {
+        await store.getState().loadSessions();
+        derivedRecent = store.getState().recent;
+      } finally {
+        window.fetch = originalFetch;
+        await store.getState().loadSessions();
+      }
+      return {
+        ok:
+          derivedRecent?.[0]?.id === "synthetic-recent" &&
+          derivedRecent?.[0]?.summary === "Last assistant answer",
+        recent: derivedRecent,
+      };
+    });
+
+    check("startup: phase is explicit", () => ({
+      ok: ["shell", "connected", "hydrated"].includes(api.phase),
+      phase: api.phase,
+    }));
 
     check("prefs: thinkingPause exists", () => {
       const v = api.prefs && api.prefs.thinkingPause;
@@ -174,7 +289,7 @@ new Promise((resolve) => {
       };
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
       document.body.click();
-      await sleep(300);
+      await waitFor(() => !document.querySelector(".popover"), 20);
       return out;
     };
 
@@ -246,7 +361,7 @@ new Promise((resolve) => {
     });
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     document.body.click();
-    await sleep(250);
+    await waitFor(() => !document.querySelector(".popover"), 20);
 
     // ── 4c. running tool name carries the per-letter sweep ──────────────
     store.setState({
@@ -538,7 +653,7 @@ new Promise((resolve) => {
       }));
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
       await store.getState().setMode("Fast");
-      await sleep(200);
+      await waitFor(() => !document.querySelector(".effort-panel, .popover"), 20);
     }
     store.setState({ status: prevModeStatus });
     await sleep(200);
@@ -625,7 +740,7 @@ new Promise((resolve) => {
         return { ok: Boolean(count && /^1\/1$/.test(count.textContent.trim())), text: count ? count.textContent.trim() : null };
       });
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-      await sleep(250);
+      await waitFor(() => !document.querySelector(".find-bar"), 20);
       check("find: closes on Escape", () => ({ ok: !document.querySelector(".find-bar") }));
     }
 
@@ -677,9 +792,9 @@ new Promise((resolve) => {
         };
       });
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-      await sleep(250);
+      await waitForClosed("compareOpen", ".compare-panel");
       check("siblings: compare closes on Escape", () => ({
-        ok: !document.querySelector(".compare-panel"),
+        ok: store.getState().compareOpen === false && !document.querySelector(".compare-panel"),
       }));
     }
 
@@ -763,7 +878,10 @@ new Promise((resolve) => {
     if (approveBtn) {
       approveBtn.click();
       await waitFor(() => store.getState().error, 20);
-      await sleep(300);
+      await waitFor(() => {
+        const btns = Array.from(document.querySelectorAll(".tool-approval-actions button"));
+        return btns.length === 4 && btns.every((b) => !b.disabled) ? true : null;
+      });
       check("approval: buttons re-enable after a failed resolve", () => {
         const btns = Array.from(document.querySelectorAll(".tool-approval-actions button"));
         return {
@@ -773,7 +891,7 @@ new Promise((resolve) => {
         };
       });
       store.setState({ approval: null, error: null });
-      await sleep(200);
+      await waitForClosed("approval", ".tool-approval");
     }
 
     // ── 9b2. plan approvals ─────────────────────────────────────────────
@@ -810,7 +928,12 @@ new Promise((resolve) => {
     if (planExecute) {
       planExecute.click();
       await waitFor(() => store.getState().error, 20);
-      await sleep(300);
+      await waitFor(() => {
+        const btns = Array.from(
+          document.querySelectorAll(".plan-approval .tool-approval-actions button"),
+        );
+        return btns.length === 2 && btns.every((b) => !b.disabled) ? true : null;
+      });
       check("plan: buttons re-enable after a failed resolve", () => {
         const btns = Array.from(
           document.querySelectorAll(".plan-approval .tool-approval-actions button"),
@@ -824,7 +947,7 @@ new Promise((resolve) => {
         };
       });
       store.setState({ planApproval: null, error: null });
-      await sleep(200);
+      await waitForClosed("planApproval", ".plan-approval");
     }
 
     store.setState({
@@ -840,7 +963,7 @@ new Promise((resolve) => {
       document.querySelectorAll(".plan-approval .tool-approval-actions button"),
     ).find((b) => b.textContent.trim() === "Discard");
     if (planDiscard) planDiscard.click();
-    await waitFor(() => store.getState().planApproval === null, 20);
+    await waitForClosed("planApproval", ".plan-approval");
     check("plan: discard closes the dialog", () => ({
       ok: store.getState().planApproval === null && !document.querySelector(".plan-approval"),
     }));
@@ -858,7 +981,7 @@ new Promise((resolve) => {
       document.querySelectorAll(".plan-approval .tool-approval-actions button"),
     ).find((b) => b.textContent.trim() === "Execute plan");
     if (planGo) planGo.click();
-    await waitFor(() => store.getState().planApproval === null, 20);
+    await waitForClosed("planApproval", ".plan-approval");
     check("plan: execute closes the dialog", () => ({
       ok: store.getState().planApproval === null && !document.querySelector(".plan-approval"),
     }));
@@ -901,7 +1024,7 @@ new Promise((resolve) => {
       };
     });
     store.setState({ approval: null });
-    await sleep(200);
+    await waitForClosed("approval", ".tool-approval");
 
     // ── 9f. write gate offers four decisions; Escape denies ─────────────
     store.setState({
@@ -933,7 +1056,7 @@ new Promise((resolve) => {
     const sessionBtn = Array.from(document.querySelectorAll(".tool-approval-actions button"))
       .find((b) => b.textContent.trim() === "Always this session");
     if (sessionBtn) sessionBtn.click();
-    await sleep(250);
+    await waitFor(() => document.querySelector(".tool-approval-confirm"), 20);
     check("trust: standing decision asks for confirmation first", () => {
       const panel = document.querySelector(".tool-approval-confirm");
       const text = panel ? panel.textContent : "";
@@ -949,11 +1072,10 @@ new Promise((resolve) => {
       document.querySelectorAll(".tool-approval-actions button"),
     ).find((b) => b.textContent.trim() === "Allow for session");
     if (confirmSession) confirmSession.click();
-    await waitFor(() => store.getState().approval === null, 20);
+    await waitForClosed("approval", ".tool-approval");
     check("trust: confirming 'for session' resolves the synthetic gate", () => ({
-      ok: store.getState().approval === null,
+      ok: store.getState().approval === null && !document.querySelector(".tool-approval"),
     }));
-    await sleep(200);
 
     // Always allow is the dangerous tier: the warning must name the scope and
     // the way out, and Escape must back out without deciding.
@@ -970,7 +1092,6 @@ new Promise((resolve) => {
       },
     });
     await waitFor(() => document.querySelector(".tool-approval"), 20);
-    await sleep(250);
     const persistBtn = await waitFor(
       () =>
         Array.from(document.querySelectorAll(".tool-approval-actions button")).find(
@@ -979,7 +1100,7 @@ new Promise((resolve) => {
       20,
     );
     if (persistBtn) persistBtn.click();
-    await sleep(250);
+    await waitFor(() => document.querySelector(".tool-approval-confirm"), 20);
     check("trust: always-allow names scope and revocation", () => {
       const panel = document.querySelector(".tool-approval-confirm");
       const text = panel ? panel.textContent : "";
@@ -992,8 +1113,8 @@ new Promise((resolve) => {
         text: text.slice(0, 160),
       };
     });
-    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-    await sleep(250);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await waitFor(() => !document.querySelector(".tool-approval-confirm"), 20);
     check("trust: Escape backs out of the warning, gate stays open", () => {
       const labels = Array.from(document.querySelectorAll(".tool-approval-actions button")).map(
         (b) => b.textContent.trim(),
@@ -1006,12 +1127,11 @@ new Promise((resolve) => {
         labels,
       };
     });
-    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-    await waitFor(() => store.getState().approval === null, 20);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await waitForClosed("approval", ".tool-approval");
     check("trust: second Escape denies the write gate", () => ({
-      ok: store.getState().approval === null,
+      ok: store.getState().approval === null && !document.querySelector(".tool-approval"),
     }));
-    await sleep(200);
 
     store.setState({
       approval: {
@@ -1026,12 +1146,11 @@ new Promise((resolve) => {
       },
     });
     await waitFor(() => document.querySelector(".tool-approval"), 20);
-    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-    await waitFor(() => store.getState().approval === null, 20);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await waitForClosed("approval", ".tool-approval");
     check("trust: Escape denies the write gate", () => ({
-      ok: store.getState().approval === null,
+      ok: store.getState().approval === null && !document.querySelector(".tool-approval"),
     }));
-    await sleep(200);
 
     // ── 9g. persistent trust round-trips through the real sidecar ───────
     // run-smoke boots the sidecar with a throwaway DIZEL_CONFIG_DIR, so this
@@ -1105,7 +1224,7 @@ new Promise((resolve) => {
       await sleep(200);
     }
     store.getState().closeSettings();
-    await sleep(200);
+    await waitForClosed("settingsOpen", ".settings-modal");
 
     // ── 9i. Per-provider usage limits ───────────────────────────────────
     check("limits: provider defaults reach the renderer", () => {
@@ -1162,7 +1281,7 @@ new Promise((resolve) => {
       };
     });
     store.getState().closeSettings();
-    await sleep(200);
+    await waitForClosed("settingsOpen", ".settings-modal");
 
     // ── 9d0. Attached skill chips ───────────────────────────────────────
     // Picking a skill attaches a chip and keeps the draft short; the model
@@ -1320,7 +1439,7 @@ new Promise((resolve) => {
     });
     store.getState().closePalette();
     if (!hadDebug) store.getState().toggleDebug();
-    await sleep(250);
+    await waitForClosed("paletteOpen", ".command-palette");
 
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }));
     const palInput = await waitFor(() => document.querySelector(".command-palette input"), 20);
@@ -1369,9 +1488,9 @@ new Promise((resolve) => {
       const chatItem = Array.from(document.querySelectorAll(".command-palette .command-item"))
         .find((i) => /Alpha launch plan/.test(i.textContent));
       if (chatItem) chatItem.click();
-      await sleep(250);
+      await waitForClosed("paletteOpen", ".command-palette");
       check("palette: picking a chat opens it and closes", () => ({
-        ok: openedId === "smoke-pal-s1" && store.getState().paletteOpen === false,
+        ok: openedId === "smoke-pal-s1" && store.getState().paletteOpen === false && !document.querySelector(".command-palette"),
         openedId,
         open: store.getState().paletteOpen,
       }));
@@ -1386,9 +1505,9 @@ new Promise((resolve) => {
       const cmdItem = Array.from(document.querySelectorAll(".command-palette .command-item"))
         .find((i) => /\/skills/.test(i.textContent));
       if (cmdItem) cmdItem.click();
-      await sleep(250);
+      await waitForClosed("paletteOpen", ".command-palette");
       check("palette: picking a command runs it and closes", () => ({
-        ok: slashArg === "/skills" && store.getState().paletteOpen === false,
+        ok: slashArg === "/skills" && store.getState().paletteOpen === false && !document.querySelector(".command-palette"),
         slashArg,
         open: store.getState().paletteOpen,
       }));
@@ -1397,7 +1516,7 @@ new Promise((resolve) => {
       store.getState().openPalette();
       await waitFor(() => document.querySelector(".command-palette input"), 20);
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-      await sleep(250);
+      await waitForClosed("paletteOpen", ".command-palette");
       check("palette: closes on Escape", () => ({
         ok: store.getState().paletteOpen === false && !document.querySelector(".command-palette"),
       }));
@@ -1421,7 +1540,7 @@ new Promise((resolve) => {
       title: doctorPanel && doctorPanel.title,
     }));
     store.getState().closeDebugPanel();
-    await sleep(200);
+    await waitForClosed("debugPanel", ".debug-panel");
 
     // ── 9f0. Scorecard panel ────────────────────────────────────────────
     const scoredPath = window.__SCORECARD_PATH;
@@ -1439,7 +1558,7 @@ new Promise((resolve) => {
         body: cardPanel && cardPanel.body.slice(0, 100),
       }));
       store.getState().closeDebugPanel();
-      await sleep(200);
+      await waitForClosed("debugPanel", ".debug-panel");
     } else {
       check("scorecard: fixture checkpoint present", () => ({ ok: false }));
     }
@@ -1458,7 +1577,7 @@ new Promise((resolve) => {
       body: costPanel && costPanel.body.slice(0, 100),
     }));
     store.getState().closeDebugPanel();
-    await sleep(200);
+    await waitForClosed("debugPanel", ".debug-panel");
 
     // ── 9f2. Project memory ─────────────────────────────────────────────
     await store.getState().runSlash("/memory add Uses CRLF for .cmd files.");
@@ -1471,7 +1590,7 @@ new Promise((resolve) => {
       body: memoryPanel && memoryPanel.body.slice(0, 100),
     }));
     store.getState().closeDebugPanel();
-    await sleep(150);
+    await waitForClosed("debugPanel", ".debug-panel");
     await store.getState().runSlash("/memory clear");
     const clearedPanel = await waitFor(() => {
       const p = store.getState().debugPanel;
@@ -1482,7 +1601,7 @@ new Promise((resolve) => {
       body: clearedPanel && clearedPanel.body,
     }));
     store.getState().closeDebugPanel();
-    await sleep(150);
+    await waitForClosed("debugPanel", ".debug-panel");
 
     // ── 9f3. /review and /commit send the diff, show a compact line ─────
     const realFetchGit = window.fetch;
@@ -1623,13 +1742,13 @@ new Promise((resolve) => {
         seen: store.getState().releaseNotesSeen,
       }));
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-      await sleep(250);
+      await waitForClosed("releaseNotesOpen", ".release-notes-modal");
       check("release notes: closes on Escape", () => ({
         ok: store.getState().releaseNotesOpen === false && !document.querySelector(".release-notes-modal"),
       }));
     }
     store.getState().closeSettings();
-    await sleep(200);
+    await waitForClosed("settingsOpen", ".settings-modal");
 
     // ── 9j. image input follows the model's vision flag ─────────────────
     // That flag now comes from the provider's own capabilities (Ollama
@@ -1652,14 +1771,14 @@ new Promise((resolve) => {
         };
       });
       addTrigger.click();
-      await sleep(200);
+      await waitFor(() => !document.querySelector(".popover"), 20);
     }
 
     // ── 9k. context panel ───────────────────────────────────────────────
     const ctxTrigger = document.querySelector('[data-capability="context.rail"]');
     if (ctxTrigger) {
       ctxTrigger.click();
-      await sleep(400);
+      await waitFor(() => document.querySelectorAll(".ctx-row span").length >= 3, 20);
       check("context: panel lists the prompt blocks", () => {
         const panel = document.querySelector(".ctx-panel");
         const labels = Array.from(
@@ -1677,7 +1796,7 @@ new Promise((resolve) => {
       document.dispatchEvent(
         new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
       );
-      await sleep(300);
+      await waitFor(() => !document.querySelector(".ctx-panel"), 20);
       check("context: panel closes on Escape", () => ({
         ok: !document.querySelector(".ctx-panel"),
       }));
@@ -1889,7 +2008,7 @@ new Promise((resolve) => {
       verbosity: store.getState().verbosity,
     }));
     store.getState().closeSettings();
-    await sleep(200);
+    await waitForClosed("settingsOpen", ".settings-modal");
 
     // ── 9p. System theme option ────────────────────────────────────────
     store.getState().openSettings("Appearance");
@@ -1906,7 +2025,198 @@ new Promise((resolve) => {
       return { ok: labels.includes("System"), labels };
     });
     store.getState().closeSettings();
-    await sleep(200);
+    await waitForClosed("settingsOpen", ".settings-modal");
+
+    // ── 9n. stable motion identity ───────────────────────────────────────
+    const motionSavedMessages = store.getState().messages;
+    store.setState({ toast: null });
+    await waitFor(() => !document.querySelector(".toast"), 20);
+    store.getState().notify("Identical full-smoke motion toast");
+    const firstMotionToast = await waitFor(() => document.querySelector(".toast"), 20);
+    store.getState().notify("Identical full-smoke motion toast");
+    await sleep(80);
+    check("motion: identical toast replacement retains DOM identity", () => ({
+      ok: Boolean(firstMotionToast && document.querySelector(".toast") === firstMotionToast),
+    }));
+    store.setState({ toast: null });
+    await waitFor(() => !document.querySelector(".toast"), 20);
+
+    const motionNow = Date.now();
+    const motionMessages = [
+      { id: "full-motion-u", role: "user", content: "Synthetic stability prompt", createdAt: motionNow },
+      {
+        id: "full-motion-a",
+        role: "assistant",
+        content: "Synthetic streaming response",
+        createdAt: motionNow + 1,
+        streaming: true,
+        tools: [{ id: "full-motion-tool", name: "read_file", detail: "synthetic.txt", status: "done" }],
+      },
+    ];
+    store.setState({ messages: motionMessages, streaming: true });
+    const fullMotionMessage = await waitFor(() => document.querySelector('[data-mid="full-motion-a"]'), 20);
+    const fullMotionTool = await waitFor(() => document.querySelector(".tool-entry"), 20);
+    store.setState({
+      messages: motionMessages.map((message) =>
+        message.id === "full-motion-a"
+          ? { ...message, content: "Synthetic streaming response with more text" }
+          : message,
+      ),
+      streaming: true,
+    });
+    await sleep(250);
+    check("motion: streaming update retains the message node", () => ({
+      ok: Boolean(fullMotionMessage && document.querySelector('[data-mid="full-motion-a"]') === fullMotionMessage),
+    }));
+    check("motion: streaming update retains the tool node", () => ({
+      ok: Boolean(fullMotionTool && document.querySelector(".tool-entry") === fullMotionTool),
+    }));
+    check("motion: streaming update does not animate the message root", () => ({
+      ok: Boolean(fullMotionMessage && fullMotionMessage.getAnimations().length === 0),
+    }));
+    store.setState({ messages: motionSavedMessages, streaming: false });
+    await sleep(250);
+
+    // ── 9q. Compare versions modal ─────────────────────────────────────
+    const compareNow = Date.now();
+    const compareVersions = [
+      {
+        id: "smoke-v1",
+        role: "assistant",
+        createdAt: compareNow - 90000,
+        durationMs: 3100,
+        content: "## Quick answer\n\nInstall it with `pip install dizel`.\n\n```bash\ndizel --version\n```",
+      },
+      {
+        id: "smoke-v2",
+        role: "assistant",
+        createdAt: compareNow - 12000,
+        durationMs: 2400,
+        content: "## Quick answer\n\nInstall it, then run `dizel`.\n\nIt works offline.",
+      },
+    ];
+    store.setState({
+      messages: [
+        {
+          id: "smoke-compare",
+          role: "assistant",
+          content: compareVersions[1].content,
+          siblings: compareVersions,
+          siblingIndex: 1,
+        },
+      ],
+    });
+    store.getState().openCompare("smoke-compare");
+    await waitFor(() => document.querySelector(".compare-panel"), 20);
+    await sleep(400);
+    check("compare: uses the shared modal shell", () => {
+      const panel = document.querySelector(".compare-panel");
+      return {
+        ok: Boolean(panel) && panel.classList.contains("modal"),
+        classes: panel ? panel.className : null,
+      };
+    });
+    check("compare: modal is sized and centred, not a full-width sheet", () => {
+      const panel = document.querySelector(".compare-panel");
+      if (!panel) return { ok: false, reason: "missing" };
+      const rect = panel.getBoundingClientRect();
+      const limit = window.innerWidth * 0.92 + 2;
+      return {
+        ok:
+          rect.width <= limit &&
+          Math.abs(rect.left - (window.innerWidth - rect.right)) < 2 &&
+          rect.top > 24,
+        width: Math.round(rect.width),
+        limit: Math.round(limit),
+        top: Math.round(rect.top),
+      };
+    });
+    check("compare: the title outranks reply headings", () => {
+      const title = document.querySelector(".compare-heading h2");
+      const heading = document.querySelector(".compare-col-body h2");
+      const titlePx = title ? parseFloat(getComputedStyle(title).fontSize) : 0;
+      const headingPx = heading ? parseFloat(getComputedStyle(heading).fontSize) : 0;
+      return { ok: titlePx > headingPx, titlePx, headingPx };
+    });
+    check("compare: panel has a real surface, not the blurred backdrop", () => {
+      const panel = document.querySelector(".compare-panel");
+      const bg = panel ? getComputedStyle(panel).backgroundColor : "";
+      return { ok: Boolean(bg) && bg !== "rgba(0, 0, 0, 0)" && bg !== "transparent", bg };
+    });
+    check("compare: columns do not clip horizontally", () => {
+      const cols = Array.from(document.querySelectorAll(".compare-col"));
+      return {
+        ok:
+          cols.length === 2 &&
+          cols.every((col) => col.scrollWidth <= col.clientWidth + 1),
+        widths: cols.map((col) => [col.scrollWidth, col.clientWidth]),
+      };
+    });
+    check("compare: one action per column, live one marked In use", () => {
+      const uses = document.querySelectorAll(".compare-use");
+      const inUse = document.querySelectorAll(".compare-in-use");
+      return { ok: uses.length === 1 && inUse.length === 1, uses: uses.length, inUse: inUse.length };
+    });
+    const compareUse = document.querySelector(".compare-use");
+    if (compareUse) compareUse.click();
+    await sleep(450);
+    check("compare: Use this version switches the reply and closes", () => ({
+      ok:
+        store.getState().messages[0]?.siblingIndex === 0 &&
+        store.getState().compareOpen === false,
+      index: store.getState().messages[0]?.siblingIndex,
+      open: store.getState().compareOpen,
+    }));
+
+    // ── 9r. Compared model column ──────────────────────────────────────
+    store.getState().openCompare("smoke-compare");
+    store.setState({
+      comparison: {
+        status: "done",
+        provider: "ollama",
+        model: "smoke:1",
+        text: "A second opinion.",
+        elapsedMs: 1200,
+        error: null,
+      },
+    });
+    await sleep(350);
+    check("compare: a compared model gets its own column", () => {
+      const extra = document.querySelector(".compare-col.is-extra");
+      return {
+        ok: Boolean(extra) && /smoke:1/.test(extra.textContent || ""),
+        cols: document.querySelectorAll(".compare-col").length,
+      };
+    });
+    const adoptButton = document.querySelector(".compare-col.is-extra .compare-use");
+    if (adoptButton) adoptButton.click();
+    await sleep(350);
+    check("compare: adopting the compared reply adds a sibling", () => {
+      const message = store.getState().messages[0];
+      return {
+        ok: message.siblings.length === 3 && message.siblingIndex === 2,
+        siblings: message.siblings.length,
+        index: message.siblingIndex,
+        cleared: store.getState().comparison === null,
+      };
+    });
+    store.getState().closeCompare();
+    await sleep(250);
+
+    // ── 9s. System theme resolves before it reaches the DOM ────────────
+    store.getState().setTheme("system");
+    await sleep(150);
+    check("theme: System never writes data-theme=system", () => {
+      const value = document.documentElement.dataset.theme;
+      return { ok: value === "dark" || value === "light", value };
+    });
+    store.getState().setTheme("dark-blue");
+    check("theme: a concrete theme is applied verbatim", () => ({
+      ok: document.documentElement.dataset.theme === "dark-blue",
+      value: document.documentElement.dataset.theme,
+    }));
+    store.getState().setTheme("dark");
+    await sleep(150);
 
     // ── 10. no runtime errors ───────────────────────────────────────────
     check("runtime: no errors thrown", () => ({ ok: errors.length === 0, errors: errors.slice(0, 5) }));

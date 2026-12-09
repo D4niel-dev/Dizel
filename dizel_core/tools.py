@@ -12,8 +12,10 @@ Design rules, all of which exist to keep a 1.6B model from making a mess:
 * **Reviewed writes.** `write_file` and `edit_file` change files only after the
   calling surface shows a diff and the user approves it. `delete_file` moves a
   file to the recycle bin, but only after an explicit per-call approval — it is
-  never auto-approved by any trust setting. Nothing executes a shell command; a
-  model with arbitrary command execution is a vulnerability with a chat interface.
+  never auto-approved by any trust setting. `run_command` executes one shell
+  command only after a per-call review. The sole exception is an Agent task the
+  user explicitly starts in Full access: that skips the command prompt for that
+  task's own run only, never globally.
 * **Bounded.** Every tool caps its output. An unbounded result would blow the
   2,048-token window in one call and take the conversation with it.
 * **Off by default.** The prompt block costs tokens on every request, so tools are
@@ -29,7 +31,9 @@ import math
 import operator
 import os
 import re
+import shutil
 import stat
+import time
 import tempfile
 import threading
 from dataclasses import dataclass
@@ -58,10 +62,47 @@ BLOCKED_PARTS = {"node_modules", ".git", "__pycache__", ".venv", "dist", ".next"
 # ── Session toggle ───────────────────────────────────────────────────────────
 _ENABLED = False
 
+# Small local models stall when handed a long tool menu: gemma4:e2b answers
+# nothing at all at eight tools and works at six. Compact mode advertises the
+# six the agent actually needs for a code task.
+_CORE_TOOLS = ("read_file", "list_dir", "grep", "write_file", "edit_file", "plan")
+# An Agent run trades the optional plan tool for the two it needs to verify its
+# own work. Seven schemas is still comfortably short; eight stalled small local
+# models, so `plan` gives way rather than simply adding to the menu.
+_AGENT_CORE_TOOLS = (
+    "read_file",
+    "list_dir",
+    "grep",
+    "write_file",
+    "edit_file",
+    "run_command",
+    "preview",
+)
+
 
 def set_enabled(value: bool) -> None:
     global _ENABLED
     _ENABLED = bool(value)
+
+
+def compact_enabled() -> bool:
+    """Whether the prompt should advertise only the core tools."""
+    try:
+        from .config_manager import ConfigManager
+
+        return bool(ConfigManager.load().get("tools", {}).get("compact", False))
+    except Exception:
+        return False
+
+
+def set_compact(enabled: bool) -> None:
+    from .config_manager import ConfigManager
+
+    cfg = ConfigManager.load()
+    if not isinstance(cfg.get("tools"), dict):
+        cfg["tools"] = {}
+    cfg["tools"]["compact"] = bool(enabled)
+    ConfigManager.save(cfg)
 
 
 def is_enabled() -> bool:
@@ -87,6 +128,20 @@ class PlanChange:
     task: str
     steps: tuple[str, ...]
     tool: str = "plan"
+
+
+@dataclass(frozen=True)
+class CommandChange:
+    """One reviewed shell command; Full access is scoped to one Agent run."""
+
+    tool: str
+    command: str
+    cwd: str
+    shell: str
+    timeout: int = 30
+    session_id: str = ""
+    source: str = "agent"
+    task_id: str = ""
 
 
 @dataclass
@@ -135,7 +190,7 @@ def _read_text(path: Path) -> str:
 
 # ── Files ────────────────────────────────────────────────────────────────────
 def _read_file(path: str, start: int = 1, end: int = 0) -> str:
-    target = Path(path).expanduser()
+    target = _anchor(path)
     if not target.exists():
         return f"No such file: {path}"
     if not target.is_file():
@@ -163,7 +218,7 @@ def _read_file(path: str, start: int = 1, end: int = 0) -> str:
 
 
 def _list_dir(path: str = ".", pattern: str = "") -> str:
-    target = Path(path).expanduser()
+    target = _anchor(path)
     if not target.exists():
         return f"No such directory: {path}"
     if not target.is_dir():
@@ -191,7 +246,7 @@ def _list_dir(path: str = ".", pattern: str = "") -> str:
 
 
 def _find_files(pattern: str = "*", path: str = ".") -> str:
-    root = Path(path).expanduser()
+    root = _anchor(path)
     if not root.exists():
         return f"No such directory: {path}"
     matches = []
@@ -207,7 +262,7 @@ def _find_files(pattern: str = "*", path: str = ".") -> str:
 
 
 def _grep(pattern: str, path: str = ".", glob: str = "*") -> str:
-    root = Path(path).expanduser()
+    root = _anchor(path)
     if not root.exists():
         return f"No such path: {path}"
     try:
@@ -256,8 +311,53 @@ def _file_info(path: str) -> str:
 
 
 # ── Reviewed writes ──────────────────────────────────────────────────────────
+# The Agent surface can point writes at a folder the user picked, instead of the
+# directory the sidecar happened to start in. This is a deliberate, single-user
+# override: the desktop calls set_project_root when a task starts and clears it
+# when the user returns to Chat. Reads stay unrestricted either way.
+_PROJECT_ROOT: Path | None = None
+_PROJECT_ROOT_LOCK = threading.RLock()
+
+
+def set_project_root(path: str | Path) -> Path:
+    """Restrict reviewed writes to *path* and return the resolved folder."""
+    target = Path(path).expanduser().resolve(strict=True)
+    if not target.is_dir():
+        raise ValueError("The project root must be a folder.")
+    global _PROJECT_ROOT
+    with _PROJECT_ROOT_LOCK:
+        _PROJECT_ROOT = target
+    return target
+
+
+def clear_project_root() -> None:
+    """Return reviewed writes to the sidecar's launch directory."""
+    global _PROJECT_ROOT
+    with _PROJECT_ROOT_LOCK:
+        _PROJECT_ROOT = None
+
+
+def project_root() -> Path:
+    with _PROJECT_ROOT_LOCK:
+        root = _PROJECT_ROOT
+    return root or Path.cwd().resolve()
+
+
 def _project_root() -> Path:
-    return Path.cwd().resolve()
+    return project_root()
+
+
+def _anchor(raw: str) -> Path:
+    """Resolve a tool path the way the user reads it.
+
+    Relative paths belong to the task's workspace, not to whatever folder the
+    sidecar happened to start in — otherwise an Agent run on another project
+    reads this repo's README instead of the one it was pointed at. Absolute
+    paths are still honoured as given.
+    """
+    value = str(raw or ".").strip().strip("\"'") or "."
+    path = Path(value).expanduser()
+    return path if path.is_absolute() else (_project_root() / path)
 
 
 def _resolve_write(path: str) -> tuple[Path | None, str]:
@@ -322,12 +422,12 @@ def _diff_change(before: str, after: str, display: str) -> tuple[str | None, int
 
 
 def _approved(
-    change: FileChange,
-    approve: Callable[[FileChange], bool] | None,
+    change: FileChange | CommandChange,
+    approve: Callable[[FileChange | CommandChange], bool] | None,
     verb: str = "Write",
 ) -> tuple[bool, str]:
     if approve is None:
-        return False, f"{verb} refused: this surface cannot approve file changes."
+        return False, f"{verb} refused: this surface cannot approve this action."
     try:
         if approve(change):
             return True, ""
@@ -358,6 +458,130 @@ def _atomic_write(target: Path, text: str) -> None:
         except OSError:
             pass
         raise
+
+
+def _folder_target(path: str) -> tuple:
+    """Resolve a folder path under the project root (created later)."""
+    raw = str(path or "").strip().strip("\"'")
+    if not raw:
+        return None, "No path given."
+    root = _project_root()
+    target = Path(raw).expanduser()
+    if not target.is_absolute():
+        target = root / target
+    try:
+        target = target.resolve(strict=False)
+    except OSError as error:
+        return None, f"Invalid path: {error}"
+    try:
+        relative = target.relative_to(root)
+    except ValueError:
+        return None, "File changes are limited to the current project directory."
+    if any(part in BLOCKED_PARTS for part in relative.parts):
+        return None, "Refusing to write generated, binary, or VCS internals."
+    return target, ""
+
+
+def _make_dir(path: str, approve=None) -> str:
+    target, error = _folder_target(path)
+    if target is None:
+        return f"[make_dir] {error}"
+    display = target.relative_to(_project_root()).as_posix() or "."
+    if target.is_dir():
+        return f"[make_dir] Already exists: {display}/"
+    if target.exists():
+        return f"[make_dir] Not a folder: {display}"
+    change = FileChange("make_dir", display, "create", f"+ {display}/", 1, 0)
+    _ui_record(action=change.action, diff=change.diff, additions=1, deletions=0)
+    allowed, reason = _approved(change, approve)
+    if not allowed:
+        return f"[make_dir] {reason}"
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError as failure:
+        return f"[make_dir] Failed: {failure}"
+    return f"[make_dir] Created {display}/"
+
+
+def _transfer_file(
+    path: str, to: str, approve, *, move: bool
+) -> str:
+    """Shared body for move_file and copy_file."""
+    name = "move_file" if move else "copy_file"
+    source, error = _resolve_write(path)
+    if source is None:
+        return f"[{name}] {error}"
+    if not source.is_file():
+        return f"[{name}] No such file: {path}"
+    destination, error = _resolve_write(to)
+    if destination is None:
+        return f"[{name}] {error}"
+    root = _project_root()
+    display = source.relative_to(root).as_posix()
+    target_display = destination.relative_to(root).as_posix()
+    if destination == source:
+        return f"[{name}] Source and destination are the same file."
+    if destination.exists():
+        return f"[{name}] Destination exists: {target_display}"
+    change = FileChange(
+        name, f"{display} → {target_display}", "rename" if move else "copy",
+        f"+ {target_display}", 1, 0,
+    )
+    _ui_record(action=change.action, diff=change.diff, additions=1, deletions=0)
+    allowed, reason = _approved(change, approve)
+    if not allowed:
+        return f"[{name}] {reason}"
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if move:
+            shutil.move(str(source), str(destination))
+        else:
+            shutil.copy2(str(source), str(destination))
+    except OSError as failure:
+        return f"[{name}] Failed: {failure}"
+    verb = "Moved" if move else "Copied"
+    return f"[{name}] {verb} {display} → {target_display}"
+
+
+def _move_file(path: str, to: str, approve=None) -> str:
+    return _transfer_file(path, to, approve, move=True)
+
+
+def _copy_file(path: str, to: str, approve=None) -> str:
+    return _transfer_file(path, to, approve, move=False)
+
+
+def _append_file(path: str, content: str, approve=None) -> str:
+    target, error = _resolve_write(path)
+    if target is None:
+        return f"[append_file] {error}"
+    addition = str(content or "")
+    if not addition:
+        return "[append_file] No content given."
+    if len(addition) > MAX_WRITE_CHARS:
+        return f"[append_file] Content is too large ({len(addition):,} chars)."
+    root = _project_root()
+    display = target.relative_to(root).as_posix()
+    existing = ""
+    if target.exists():
+        try:
+            existing = target.read_text(encoding="utf-8", errors="replace")
+        except OSError as failure:
+            return f"[append_file] Could not read {display}: {failure}"
+    lines = addition.count("\n") + (0 if addition.endswith("\n") else 1)
+    change = FileChange(
+        "append_file", display, "append", "+ " + addition[:2000], lines, 0
+    )
+    _ui_record(action=change.action, diff=change.diff, additions=lines, deletions=0)
+    allowed, reason = _approved(change, approve)
+    if not allowed:
+        return f"[append_file] {reason}"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write(target, existing + addition)
+    except OSError as failure:
+        return f"[append_file] Failed: {failure}"
+    return f"[append_file] Appended {lines} line(s) to {display}"
 
 
 def _write_file(
@@ -526,6 +750,236 @@ def _delete_file(
     return f"[delete_file] Deleted {display} (recycle bin)"
 
 
+
+# ── Commands ─────────────────────────────────────────────────────────────────
+MAX_COMMAND_CHARS = 4000
+MAX_COMMAND_OUTPUT = 8000
+
+
+def _command_shell(shell: str, command: str) -> tuple[list[str] | None, str]:
+    """A fixed shell invocation; the command is never interpreted by Python."""
+    try:
+        from .terminal import command_spec, normalize_shell
+
+        name = normalize_shell(shell)
+        return command_spec(name, command), name
+    except ValueError:
+        return None, ""
+
+
+def _preview(
+    target: str = "",
+    command: str = "",
+    cwd: str = "",
+    timeout: int = 30,
+    shell: str = "",
+    approve: Callable[[CommandChange], bool] | None = None,
+    context: dict | None = None,
+) -> str:
+    """Open a static page or keep a local dev server alive for the user."""
+    text = str(command or "").strip()
+    if len(text) > MAX_COMMAND_CHARS:
+        return f"[preview] Command is too long ({len(text):,} chars)."
+
+    from . import preview, terminal
+
+    root = _project_root().resolve()
+    try:
+        seconds = max(5, min(120, int(timeout or 30)))
+    except (TypeError, ValueError):
+        seconds = 30
+
+    if text:
+        raw_cwd = str(cwd or "").strip()
+        target_dir = (root / raw_cwd).resolve() if raw_cwd and not Path(raw_cwd).is_absolute() else (
+            Path(raw_cwd).resolve() if raw_cwd else root
+        )
+        try:
+            target_dir.relative_to(root)
+        except ValueError:
+            return "[preview] Refusing to run outside the workspace."
+        if not target_dir.is_dir():
+            return f"[preview] No such folder: {raw_cwd}"
+        try:
+            shell_name = terminal.normalize_shell(shell or terminal.default_shell())
+        except ValueError as error:
+            return f"[preview] {error}"
+        relative_cwd = target_dir.relative_to(root).as_posix() or "."
+        task_id = str((context or {}).get("task_id") or "")[:80]
+        change = CommandChange(
+            "preview",
+            text,
+            relative_cwd,
+            shell_name,
+            seconds,
+            "",
+            "preview",
+            task_id,
+        )
+        allowed, reason = _approved(change, approve, verb="Preview")
+        if not allowed:
+            return f"[preview] {reason}"
+        try:
+            state = preview.start_command(
+                str(root), text, cwd=relative_cwd, shell=shell_name, timeout=seconds
+            )
+        except ValueError as error:
+            return f"[preview] {error}"
+        deadline = time.monotonic() + seconds + 8
+        while state.get("status") == "starting" and time.monotonic() < deadline:
+            time.sleep(0.35)
+            later = preview.get(str(root))
+            if later is not None:
+                state = later
+    else:
+        try:
+            state = preview.start_static(str(root), target)
+        except ValueError as error:
+            return f"[preview] {error}"
+
+    if state.get("status") != "ready":
+        message = state.get("error") or "The preview did not become ready."
+        return f"[preview] Failed: {message}"
+
+    _ui_record(
+        preview_url=state.get("url") or "",
+        preview_kind=state.get("mode") or "static",
+        preview_workspace=str(root),
+        preview_target=state.get("target") or target,
+        preview_id=state.get("id") or "",
+    )
+    label = state.get("entry") or state.get("target") or "local preview"
+    return (
+        f'[preview] Live at {state["url"]} — {label}. '
+        "It is open in the workspace preview until the user stops it."
+    )
+
+
+# Commands that start a server and never return. The terminal runs one
+# foreground command at a time, so these burn the whole timeout and then leave
+# a half-dead process behind — which is exactly the loop an agent falls into.
+_SERVER_PATTERNS = (
+    r"\bhttp\.server\b",
+    r"\bhttp-server\b",
+    r"\bnpx\s+serve\b",
+    r"\bpython3?\s+-m\s+http\.server\b",
+    r"\buvicorn\b",
+    r"\bgunicorn\b",
+    r"\bflask\s+run\b",
+    r"\brunserver\b",
+    r"\bphp\s+-S\b",
+    r"\bnpm\s+(?:run\s+)?(?:start|dev|serve)\b",
+    r"\b(?:yarn|pnpm|bun)\s+(?:run\s+)?(?:start|dev|serve)\b",
+    # `vite build` is a one-shot build; only the dev server blocks.
+    r"\bvite\b(?!\s+build)",
+    r"\bnext\s+dev\b",
+    r"\bastro\s+dev\b",
+    r"\bng\s+serve\b",
+    r"\bdotnet\s+watch\b",
+)
+_SERVER_RE = re.compile("|".join(_SERVER_PATTERNS), re.IGNORECASE)
+
+
+def _server_command_hint(text: str) -> str:
+    """A preview suggestion when `text` looks like a long-running server."""
+    if not _SERVER_RE.search(text):
+        return ""
+    return (
+        "[run_command] That command starts a server and never exits, so it would "
+        "block the terminal until the timeout and leave the port held.\n"
+        f"Use the preview tool instead: {{\"name\": \"preview\", \"args\": "
+        f"{{\"command\": {text!r}}}}}\n"
+        "preview keeps it running in the background and returns the local URL."
+    )
+
+
+def _run_command(
+    command: str,
+    cwd: str = "",
+    timeout: int = 30,
+    shell: str = "",
+    approve: Callable[[CommandChange], bool] | None = None,
+    context: dict | None = None,
+) -> str:
+    """Run one approved shell command in the workspace's shared terminal."""
+    text = str(command or "").strip()
+    if not text:
+        return "[run_command] No command provided."
+    if len(text) > MAX_COMMAND_CHARS:
+        return f"[run_command] Command is too long ({len(text):,} chars)."
+
+    hint = _server_command_hint(text)
+    if hint:
+        return hint
+
+    try:
+        seconds = max(1, min(60, int(timeout or 30)))
+    except (TypeError, ValueError):
+        seconds = 30
+
+    from . import terminal
+
+    root = _project_root().resolve()
+    raw_cwd = str(cwd or "").strip()
+    target = (root / raw_cwd).resolve() if raw_cwd and not Path(raw_cwd).is_absolute() else (
+        Path(raw_cwd).resolve() if raw_cwd else root
+    )
+    try:
+        target.relative_to(root)
+    except ValueError:
+        return "[run_command] Refusing to run outside the workspace."
+    if not target.is_dir():
+        return f"[run_command] No such folder: {raw_cwd}"
+
+    try:
+        session = terminal.ensure_session(str(root), shell)
+        shell_name = session.shell
+        relative_cwd = target.relative_to(root).as_posix() or "."
+    except ValueError as error:
+        return f"[run_command] {error}"
+
+    task_id = str((context or {}).get("task_id") or "")[:80]
+    change = CommandChange(
+        "run_command",
+        text,
+        relative_cwd,
+        shell_name,
+        seconds,
+        session.id,
+        "agent",
+        task_id,
+    )
+    allowed, reason = _approved(change, approve, verb="Run")
+    if not allowed:
+        return f"[run_command] {reason}"
+
+    if not session.wait_idle(2):
+        return "[run_command] The Agent terminal is busy with another command."
+    try:
+        run = session.run(
+            text,
+            cwd=relative_cwd,
+            shell=shell_name,
+            timeout=seconds,
+            source="agent",
+            task_id=task_id,
+        )
+    except (OSError, RuntimeError, ValueError) as error:
+        return f"[run_command] {error}"
+
+    if not run.wait(seconds + 10):
+        session.stop(run.id)
+        run.wait(5)
+    data = run.to_dict()
+    output = str(data.get("output") or "").strip()
+    if data.get("status") == "timed_out":
+        return f"[run_command] Timed out after {seconds}s.\n{output}".rstrip()
+    if len(output) > MAX_COMMAND_OUTPUT:
+        output = output[:MAX_COMMAND_OUTPUT] + "\n[truncated]"
+    label = "stopped" if data.get("status") == "stopped" else f"exit {data.get('exit_code')}"
+    return f"[run_command] {shell_name} · {label}\n{output or '(no output)'}"
+
+
 # ── Web ──────────────────────────────────────────────────────────────────────
 def _web_search(query: str, max_results: int = 4) -> str:
     try:
@@ -655,6 +1109,10 @@ def _remember(
 
 
 def _plan(task: str = "", steps: str = "", approve=None) -> str:
+    # Models often send `steps` as a JSON array even though the schema says
+    # string; a list used to collapse into one garbled step.
+    if isinstance(steps, (list, tuple)):
+        steps = "\n".join(str(item) for item in steps)
     parsed = []
     for line in str(steps or "").splitlines():
         text = _STEP_MARKER.sub("", line).strip()
@@ -689,6 +1147,42 @@ def _plan(task: str = "", steps: str = "", approve=None) -> str:
     )
 
 
+def _preview_versions(path: str = "") -> str:
+    """List the saved revisions of the page a live preview is showing."""
+    from dizel_core import preview_store
+
+    rel = str(path or "").strip().replace("\\", "/")
+    if not rel:
+        return "[list_preview_versions] A page path is required, e.g. docs/index.html."
+    items = preview_store.list_versions(str(_project_root()), rel)
+    if not items:
+        return f"[list_preview_versions] No saved revisions for {rel}."
+    lines = [f"[list_preview_versions] {rel} — {len(items)} revisions:"]
+    for index, item in enumerate(items, start=1):
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(item["saved"] / 1000))
+        lines.append(
+            f"- v{len(items) - index + 1} · {when} · {item['bytes']} bytes · id={item['id']}"
+        )
+    lines.append("Call read_preview_version with one of these ids.")
+    return "\n".join(lines)
+
+
+def _preview_version(path: str = "", id: str = "") -> str:
+    """Read one saved revision, clipped to something a context can hold."""
+    from dizel_core import preview_store
+
+    rel = str(path or "").strip().replace("\\", "/")
+    ident = str(id or "").strip()
+    if not rel or not ident:
+        return "[read_preview_version] Both path and id are required."
+    record = preview_store.read_version(str(_project_root()), rel, ident)
+    if not record:
+        return f"[read_preview_version] No revision {ident} for {rel}."
+    text = str(record.get("text") or "")
+    clipped = text[:8000] + ("\n…" if len(text) > 8000 else "")
+    return f"[read_preview_version] {rel} · {ident}\n\n{clipped}"
+
+
 REGISTRY: Dict[str, Tool] = {
     tool.name: tool
     for tool in [
@@ -717,6 +1211,34 @@ REGISTRY: Dict[str, Tool] = {
             requires_approval=True,
         ),
         Tool(
+            "make_dir",
+            "create a folder in the project, including nested folders; the user approves it",
+            {"path": "string"},
+            _make_dir,
+            requires_approval=True,
+        ),
+        Tool(
+            "move_file",
+            "move or rename a project file; the user approves it",
+            {"path": "string", "to": "string"},
+            _move_file,
+            requires_approval=True,
+        ),
+        Tool(
+            "copy_file",
+            "copy a project file to a new path; the user approves it",
+            {"path": "string", "to": "string"},
+            _copy_file,
+            requires_approval=True,
+        ),
+        Tool(
+            "append_file",
+            "append text to a project file, creating it when missing; the user approves it",
+            {"path": "string", "content": "string"},
+            _append_file,
+            requires_approval=True,
+        ),
+        Tool(
             "delete_file",
             "delete a project file (moved to the recycle bin); the user must approve every deletion",
             {"path": "string"},
@@ -729,6 +1251,40 @@ REGISTRY: Dict[str, Tool] = {
             {"text": "string"},
             _remember,
             requires_approval=True,
+        ),
+        Tool(
+            "run_command",
+            "run one shell command in the workspace's Agent terminal; the user must approve every command",
+            {"command": "string", "cwd": "string?", "timeout": "int?", "shell": "string?"},
+            _run_command,
+            requires_approval=True,
+            approval_verb="Run",
+        ),
+        Tool(
+            "preview",
+            "open a live local preview of an HTML page, or run a local app, website, or any long-running program that serves localhost; it stays open until stopped and commands need approval",
+            {"target": "string?", "command": "string?", "cwd": "string?", "timeout": "int?", "shell": "string?"},
+            _preview,
+            requires_approval=True,
+            approval_verb="Preview",
+        ),
+        Tool(
+            "list_preview_versions",
+            "list the saved revisions of a workspace page's live preview",
+            {"path": "string"},
+            _preview_versions,
+        ),
+        Tool(
+            "read_preview_version",
+            "read one saved preview revision by id; call list_preview_versions first",
+            {"path": "string", "id": "string"},
+            _preview_version,
+        ),
+        Tool(
+            "spawn_agent",
+            "delegate a self-contained piece of work to a sub-agent; it runs in the same workspace and returns a report",
+            {"goal": "string", "title": "string?"},
+            lambda goal, title="": "[spawn_agent] Sub-agents are not available on this surface.",
         ),
         Tool(
             "plan",
@@ -782,29 +1338,119 @@ Available tools:
 After a tool runs you will be given its output and asked to continue. Use a tool
 only when the answer genuinely depends on it — for anything you already know, just
 answer. Never guess a file's contents when you can read it.
-For a task with several steps, call plan first with the steps; do not start
-acting until it is approved.
+You choose the tools and their order. Plan is optional: use it when a written
+checklist would help you or the user asks for one; otherwise take the next
+useful action.
+Tool calls take precedence over formatting: when you call a tool, output only the
+tool tag, with no markdown and no prose.
+{delegate}{preview}{verify}"""
+
+DELEGATE_GUIDANCE = """For a large, self-contained piece that can proceed independently, call
+spawn_agent with a complete goal. It runs in the same workspace, waits for its
+report, and then you continue. Do not use it for a quick lookup or for work you
+need to see step by step.
+"""
+
+PREVIEW_GUIDANCE = """The preview tool is a live app surface, not a screenshot. Use it to run any local
+program that serves a page at a localhost URL: a website, web app, dashboard,
+game, notebook, documentation site, or internal tool. Pass target for an existing
+HTML page, or command for a dev server or other long-running program. The preview
+stays alive until the user stops it or another preview replaces it. Use run_command
+instead for one-shot commands or programs that do not serve a localhost URL.
+"""
+
+VERIFY_GUIDANCE = """After changing code, verify it before you answer: use run_command
+for the project's test, build or lint command (or a syntax check), then read the
+exit code and output. If it failed, fix the exact error with edit_file and run it
+again. Use preview for anything that needs a browser; if it does not become
+ready, read the failure and correct it. Report what you ran and what it said —
+never claim a check passed that you did not run.
 """
 
 _CALL = re.compile(r"<tool\s+name=[\"']([\w_]+)[\"']\s*>(.*?)</tool>", re.DOTALL)
 _STEP_MARKER = re.compile(r"^\s*(?:\d+[.)]|[-*•])\s*")
 
 
+def _strip_fence(raw: str) -> str:
+    """A model that wraps the JSON in a code fence still meant it as JSON."""
+    text = raw.strip()
+    if not text.startswith("```"):
+        return text
+    text = text.split("\n", 1)[1] if "\n" in text else text
+    if text.rstrip().endswith("```"):
+        text = text.rstrip()[:-3]
+    return text.strip()
+
+
+def _load_arguments(raw: str):
+    """Parse call arguments the way models actually write them.
+
+    The common failure is a multi-line string with real newlines instead of
+    ``\n`` escapes — valid to a human, invalid JSON. ``strict=False`` accepts
+    those control characters, which is the whole point here.
+    """
+    text = _strip_fence(raw)
+    if not text:
+        return {}, ""
+    for loader in (json.loads, lambda value: json.loads(value, strict=False)):
+        try:
+            parsed = loader(text)
+        except json.JSONDecodeError:
+            continue
+        return (parsed if isinstance(parsed, dict) else {}), ""
+    try:
+        json.loads(text, strict=False)
+    except json.JSONDecodeError as error:
+        truncated = text.count('"') % 2 == 1 or not text.rstrip().endswith("}")
+        hint = (
+            "the call looks truncated — send a smaller file or continue it with edit_file"
+            if truncated
+            else "escape newlines as \\n and quotes as \\\""
+        )
+        return None, f"{error.msg} at line {error.lineno} column {error.colno}; {hint}"
+    return None, "arguments must be a JSON object"
+
+
+_OPEN_CALL = re.compile(r"<tool\s+name=[\"']([\w_]+)[\"']\s*>")
+
+
 def parse_calls(text: str) -> List[Dict[str, Any]]:
     """Every tool call in a reply, in order."""
     calls = []
-    for match in _CALL.finditer(text or ""):
+    source = text or ""
+    matches = list(_CALL.finditer(source))
+    for match in matches:
         name = match.group(1)
         raw = match.group(2).strip()
-        try:
-            args = json.loads(raw) if raw else {}
-        except json.JSONDecodeError:
+        args, problem = _load_arguments(raw)
+        if args is None:
             # A malformed call is worth surfacing, not silently dropping.
-            calls.append({"name": name, "args": {}, "error": f"could not parse arguments: {raw[:80]}"})
+            calls.append(
+                {
+                    "name": name,
+                    "args": {},
+                    "error": f"could not parse arguments: {problem} (got: {raw[:80]!r})",
+                }
+            )
             continue
-        if not isinstance(args, dict):
-            args = {}
         calls.append({"name": name, "args": args})
+
+    # A reply that stops mid-call produces no match at all. Without this the
+    # model sees silence and repeats the same oversized write.
+    covered = [(match.start(), match.end()) for match in matches]
+    for opener in _OPEN_CALL.finditer(source):
+        if any(start <= opener.start() < end for start, end in covered):
+            continue
+        calls.append(
+            {
+                "name": opener.group(1),
+                "args": {},
+                "error": (
+                    "the call was cut off before </tool> — send a smaller payload "
+                    "or write the file in two parts"
+                ),
+            }
+        )
     return calls
 
 
@@ -821,6 +1467,12 @@ def display_detail(call: Dict[str, Any]) -> str:
         return path
     if name in ("list_dir", "file_info") and path:
         return path
+    if name == "run_command":
+        command = str(args.get("command") or "").strip().replace("\n", " ")
+        return command[:120]
+    if name == "preview":
+        command = str(args.get("command") or "").strip().replace("\n", " ")
+        return command[:120] or str(args.get("target") or "Detected page")
     if name == "find_files":
         return " ".join(
             part for part in (str(args.get("pattern") or "*"), path) if part
@@ -838,10 +1490,20 @@ def display_detail(call: Dict[str, Any]) -> str:
     if name == "remember":
         return str(args.get("text") or "project memory")[:80]
     if name == "plan":
-        steps = [
-            line for line in str(args.get("steps") or "").splitlines() if line.strip()
-        ]
+        raw = args.get("steps")
+        if isinstance(raw, (list, tuple)):
+            steps = [str(item) for item in raw if str(item).strip()]
+        else:
+            steps = [line for line in str(raw or "").splitlines() if line.strip()]
         return f"Plan · {min(len(steps), 8)} steps"
+    if name == "list_preview_versions":
+        return str(args.get("path") or "")
+    if name == "read_preview_version":
+        return f"{args.get('path', '')} · {args.get('id', '')}"
+    if name == "spawn_agent":
+        title = str(args.get("title") or "").strip()
+        goal = str(args.get("goal") or "").strip().replace("\n", " ")
+        return title or goal[:120] or "Sub-agent"
     if name in ("write_file", "edit_file", "delete_file"):
         return path
     return ", ".join(f"{key}={value}" for key, value in args.items())
@@ -909,7 +1571,17 @@ def ui_payload(call: Dict[str, Any], outcome: str = "") -> Dict[str, Any]:
         payload["replacement_truncated"] = old_truncated or new_truncated
 
     meta = call.get("_ui") or {}
-    for key in ("action", "diff", "additions", "deletions"):
+    for key in (
+        "action",
+        "diff",
+        "additions",
+        "deletions",
+        "preview_url",
+        "preview_kind",
+        "preview_workspace",
+        "preview_target",
+        "preview_id",
+    ):
         if key not in meta:
             continue
         if key == "diff":
@@ -940,6 +1612,14 @@ def outcome_failed(name: str, outcome: str) -> bool:
             "Only http",
             "Write cancelled",
             "Write refused",
+            "Run cancelled",
+            "Run refused",
+            "Preview cancelled",
+            "Preview refused",
+            "No command provided",
+            "Command is too long",
+            "The Agent terminal is busy",
+            "Timed out after",
             "Delete cancelled",
             "Delete refused",
             "Plan discarded",
@@ -953,6 +1633,10 @@ def outcome_failed(name: str, outcome: str) -> bool:
             "No path",
             "Invalid path",
             "Parent directory",
+            "Already exists",
+            "Destination exists",
+            "No content",
+            "Source and destination",
             "MCP call failed",
         )
     )
@@ -960,7 +1644,9 @@ def outcome_failed(name: str, outcome: str) -> bool:
 
 def execute(
     call: Dict[str, Any],
-    approve: Callable[[FileChange], bool] | None = None,
+    approve: Callable[[FileChange | CommandChange], bool] | None = None,
+    delegate: Callable[[Dict[str, Any]], str] | None = None,
+    context: Dict[str, Any] | None = None,
 ) -> str:
     """Run one parsed call and return text to feed back to the model."""
     name = call.get("name", "")
@@ -973,11 +1659,18 @@ def execute(
     args = call.get("args", {})
     _ui_begin()
     try:
-        if tool.requires_approval:
+        if name == "spawn_agent":
+            if delegate is None:
+                outcome = "[spawn_agent] Sub-agents are not available on this surface."
+            else:
+                outcome = delegate(dict(args))
+        elif tool.requires_approval:
             if approve is None:
                 outcome = (
                     f"[{name}] {tool.approval_verb} refused: this surface cannot approve it."
                 )
+            elif name in ("run_command", "preview"):
+                outcome = tool.run(**args, approve=approve, context=context or {})
             else:
                 outcome = tool.run(**args, approve=approve)
         else:
@@ -993,10 +1686,50 @@ def execute(
     return outcome
 
 
-def prompt_block(allow_writes: bool = False) -> str:
-    """The instructions to inject when tools are enabled."""
-    listing = "\n".join(
-        f"  {tool.schema()}" for tool in catalog(include_writes=allow_writes).values()
-    )
+_TOOL_BLOCK = re.compile(r"<tool\s+name\s*=\s*[\"']?[^>]*>.*?(?:</tool>|\Z)", re.S | re.I)
+_TOOL_PARTIAL = re.compile(r"<tool\s+name\s*=.*\Z", re.S | re.I)
+
+
+def strip_tool_calls(text: str) -> str:
+    """Remove tool-call syntax from text meant for a human.
+
+    The protocol asks the model to reply with only the tag, but the tag is not
+    an answer. It used to stream straight into the transcript, so every tool
+    turn showed `<tool name="list_dir">{...}</tool>` above the reply.
+    """
+    cleaned = _TOOL_BLOCK.sub("", text or "")
+    cleaned = _TOOL_PARTIAL.sub("", cleaned)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
+def prompt_block(
+    allow_writes: bool = False,
+    allow_delegate: bool = False,
+    allow_command: bool = False,
+) -> str:
+    """The instructions to inject when tools are enabled.
+
+    A surface must only advertise the tools it can actually complete: a TUI
+    without a command dialog should not spend a round learning `run_command`
+    is refused, and only the chat surface has a sub-agent delegate.
+    """
+    entries = [
+        tool
+        for tool in catalog(include_writes=allow_writes).values()
+        if (allow_delegate or tool.name != "spawn_agent")
+        and (allow_command or tool.name not in ("run_command", "preview"))
+    ]
+    if compact_enabled():
+        keep = _AGENT_CORE_TOOLS if allow_command else _CORE_TOOLS
+        entries = [tool for tool in entries if tool.name in keep]
+    listing = "\n".join(f"  {tool.schema()}" for tool in entries)
     # Not str.format: the protocol example contains literal braces.
-    return TOOL_PROMPT.replace("{tools}", listing)
+    return (
+        TOOL_PROMPT.replace("{tools}", listing)
+        .replace("{delegate}", DELEGATE_GUIDANCE if allow_delegate else "")
+        .replace(
+            "{preview}",
+            PREVIEW_GUIDANCE if any(tool.name == "preview" for tool in entries) else "",
+        )
+        .replace("{verify}", VERIFY_GUIDANCE if allow_command else "")
+    )

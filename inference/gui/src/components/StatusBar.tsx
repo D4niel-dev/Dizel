@@ -1,12 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 
 import * as api from "../services/api";
-import type { ContextUsage } from "../services/api";
 import { useChat } from "../store/chatStore";
 import { contextUsage } from "../services/context";
 import { usageWindow } from "../services/api";
 import type { UsageWindow } from "../services/api";
-import { modelName } from "../services/model";
+import { modelName, prettyModelName } from "../services/model";
 import { ContextPanel } from "./ContextPanel";
 
 export function StatusBar() {
@@ -17,7 +16,6 @@ export function StatusBar() {
   const sessionId = useChat((s) => s.sessionId);
   const budgetOverride = useChat((s) => s.budgetOverride);
   const verbosity = useChat((s) => s.verbosity);
-  const modePrompt = useChat((s) => s.modePrompt);
   const trust = useChat((s) => s.trust);
   const approval = useChat((s) => s.approval);
   const trustActive = Boolean(trust && (trust.persistent || trust.session_trusted));
@@ -27,7 +25,9 @@ export function StatusBar() {
   useEffect(() => {
     void useChat.getState().refreshTrust();
   }, [sessionId, approval]);
-  const [usage, setUsage] = useState<ContextUsage | null>(null);
+  // Polled once by `useContextUsagePoll` at the root, because the composer's
+  // ring shows the same number.
+  const usage = useChat((s) => s.contextUsage);
   const [ctxOpen, setCtxOpen] = useState(false);
   const [ctxAnchor, setCtxAnchor] = useState<{
     left: number;
@@ -40,7 +40,10 @@ export function StatusBar() {
   useEffect(() => {
     if (!ctxOpen) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setCtxOpen(false);
+      if (event.key === "Escape") {
+        setCtxOpen(false);
+        setCtxAnchor(null);
+      }
     };
     const onDown = (event: MouseEvent) => {
       const target = event.target as Element | null;
@@ -49,6 +52,7 @@ export function StatusBar() {
         (!target.closest(".ctx-anchor") && !target.closest(".ctx-panel"))
       ) {
         setCtxOpen(false);
+        setCtxAnchor(null);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -58,18 +62,6 @@ export function StatusBar() {
       document.removeEventListener("mousedown", onDown);
     };
   }, [ctxOpen]);
-
-  // Debounced so a streaming reply doesn't fire a request per token.
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      void api
-        .contextUsage(sessionId)
-        .then(setUsage)
-        .catch(() => undefined);
-    }, 400);
-    return () => window.clearTimeout(timer);
-    // Prompt choices (mode, effort, speed, length) change the token count too.
-  }, [sessionId, messages.length, streaming, status?.is_ready, verbosity, modePrompt]);
 
   // The 12-hour usage window. Its whole point is that it *resets*, so the
   // countdown is the useful half of this chip, not the percentage.
@@ -106,7 +98,9 @@ export function StatusBar() {
       alive = false;
       window.clearInterval(timer);
     };
-  }, [messages.length, streaming]);
+    // Switching model re-arms the window server-side; read it straight away
+    // instead of waiting for the 30s tick to notice.
+  }, [messages.length, streaming, status?.api_model, status?.model_info?.ctx_len]);
 
   const info = status?.model_info ?? {};
   // Prefer the server's numbers; the local estimate is only a first-paint guess.
@@ -131,6 +125,9 @@ export function StatusBar() {
     : "Estimated until the model is loaded";
 
   const device = info.device ? String(info.device).toUpperCase() : "—";
+  // A provider model has no local device, so the segment would read "· —".
+  // Keep it for local checkpoints (where "—" means "not reported yet").
+  const showDevice = Boolean(info.device) || status?.provider === "local";
   const loading = status?.load?.status === "loading";
   const failed = status?.load?.status === "error";
   const state = !booted
@@ -147,12 +144,19 @@ export function StatusBar() {
   const busy = !booted || streaming || loading;
 
   return (
-    <footer className="statusbar">
+    <footer className="statusbar" id="app-statusbar">
       <span className={`dot ${busy ? "busy" : status?.is_ready ? "ok" : ""}`} />
       <span>{state}</span>
 
       <span className="sep">·</span>
-      <b>{booted ? modelName(status) : "—"}</b>
+      {/* Same name the header pill shows; the exact id stays in the tooltip. */}
+      <b title={status?.api_model || undefined}>
+        {booted
+          ? status && status.provider !== "local" && status.api_model
+            ? prettyModelName(status.api_model)
+            : modelName(status)
+          : "—"}
+      </b>
 
       {info.params && (
         <>
@@ -161,8 +165,12 @@ export function StatusBar() {
         </>
       )}
 
-      <span className="sep">·</span>
-      <span>{device}</span>
+      {showDevice && (
+        <>
+          <span className="sep">·</span>
+          <span>{device}</span>
+        </>
+      )}
 
       {trustActive && (
         <>
@@ -202,6 +210,7 @@ export function StatusBar() {
           onClick={() => {
             if (ctxOpen) {
               setCtxOpen(false);
+              setCtxAnchor(null);
               return;
             }
             const rect = ctxButtonRef.current?.getBoundingClientRect();
@@ -216,7 +225,7 @@ export function StatusBar() {
             {used.toLocaleString()} / {contextLength} ctx
           </span>
           <span className="ctx-bar">
-            <span className="ctx-fill" style={{ width: `${percent}%` }} />
+            <span className="ctx-fill" style={{ transform: `scaleX(${percent / 100})` }} />
             {reservedPercent > 0 && (
               <span
                 className="ctx-reserved"
@@ -230,7 +239,7 @@ export function StatusBar() {
             {usage.task}
           </span>
         )}
-        {ctxOpen && <ContextPanel usage={usage} anchor={ctxAnchor} />}
+        <ContextPanel usage={usage} anchor={ctxAnchor} />
       </span>
       {window_ && (
         <>

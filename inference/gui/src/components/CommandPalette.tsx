@@ -8,6 +8,7 @@ import {
 } from "../services/commands";
 import type { CommandEntry } from "../services/commands";
 import { useChat } from "../store/chatStore";
+import { useOpenSession } from "../lib/useOpenSession";
 import type { SessionSummary } from "../types";
 
 type PaletteItem =
@@ -41,7 +42,7 @@ export function CommandPalette() {
   const debug = useChat((s) => s.debug);
   const sessions = useChat((s) => s.sessions);
   const runSlash = useChat((s) => s.runSlash);
-  const openSession = useChat((s) => s.openSession);
+  const openSession = useOpenSession();
 
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
@@ -85,16 +86,13 @@ export function CommandPalette() {
   const pick = (item: PaletteItem) => {
     close();
     if (item.kind === "command") void runSlash(`/${item.entry.name}`);
-    else void openSession(item.session.id);
+    else openSession(item.session.id);
   };
 
   useEffect(() => {
     if (!open) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        close();
-      } else if (event.key === "ArrowDown") {
+      if (event.key === "ArrowDown") {
         event.preventDefault();
         setActiveIndex((index) => Math.min(index + 1, items.length - 1));
       } else if (event.key === "ArrowUp") {
@@ -110,22 +108,14 @@ export function CommandPalette() {
     return () => window.removeEventListener("keydown", onKey);
   }, [open, items, active, close, runSlash, openSession]);
 
-  if (!open) return null;
-
   const chatOffset = commandEntries.length;
 
   return (
-    <div className="command-palette-backdrop" onMouseDown={close}>
-      <div
-        className="command-palette"
-        role="dialog"
-        aria-label="Command palette"
+    <>
+      <input
+        ref={inputRef}
+        className="command-palette-input"
         data-capability="commands.palette"
-        onMouseDown={(event) => event.stopPropagation()}
-      >
-        <input
-          ref={inputRef}
-          className="command-palette-input"
           type="text"
           placeholder="Search commands and chats…"
           aria-label="Search commands and chats"
@@ -198,7 +188,6 @@ export function CommandPalette() {
             <kbd>esc</kbd> close
           </span>
         </div>
-      </div>
-    </div>
+    </>
   );
 }

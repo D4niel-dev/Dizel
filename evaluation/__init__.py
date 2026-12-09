@@ -3,7 +3,7 @@ evaluation — Dizel Evaluation Infrastructure.
 
 Benchmark testing, automated scoring, regression detection,
 and report generation for model checkpoints. The shipped suite is the
-15-case core benchmark; RFC-0008 forbids using it as a release gate.
+161-case core benchmark; RFC-0008 forbids using it as a release gate.
 
 Usage:
     from evaluation import EvalRunner, ReportGenerator

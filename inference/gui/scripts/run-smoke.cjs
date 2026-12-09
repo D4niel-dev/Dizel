@@ -31,6 +31,7 @@ const argOf = (name, fallback) => {
 const shot = path.join(os.tmpdir(), `dizel-smoke-${Date.now()}.png`);
 
 const env = { ...process.env };
+const sidecarError = process.argv.includes("--sidecar-error");
 // Inherited from an Electron-based parent this makes the binary act as plain
 // node and never open a window.
 delete env.ELECTRON_RUN_AS_NODE;
@@ -42,6 +43,10 @@ env.DIZEL_DEBUG = "1";
 env.DIZEL_SHOT = shot;
 env.DIZEL_SHOT_DELAY = argOf("delay", "12000");
 env.DIZEL_SHOT_SIZE = argOf("size", "1280x900");
+env.DIZEL_SHOT_STARTUP_DELAY_MS = argOf("startup-delay", "2500");
+const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "dizel-smoke-home-"));
+env.DIZEL_HOME = homeDir;
+env.DIZEL_WINDOW_STATE = path.join(homeDir, "window-state.json");
 
 // The renderer cannot read files; a composed script hands it the capability
 // manifest plus the checkpoint that carries a seeded scorecard.
@@ -52,6 +57,10 @@ const repoRoot = path.resolve(root, "..", "..");
 // real settings. Dev builds pass DIZEL_CONFIG_DIR straight through.
 const configDir = fs.mkdtempSync(path.join(os.tmpdir(), "dizel-smoke-config-"));
 env.DIZEL_CONFIG_DIR = configDir;
+if (sidecarError) {
+  env.DIZEL_PYTHON = path.join(configDir, "missing-python.exe");
+  env.DIZEL_SHOT_STARTUP_DELAY_MS = "0";
+}
 
 // Deterministic checkpoint history for the composer's "Recently loaded"
 // section: one real checkpoint and one whose file no longer exists.
@@ -106,6 +115,17 @@ try {
 }
 
 const manifestPath = path.resolve(root, "..", "..", "capabilities.json");
+const suite = argOf("suite", "full");
+if (suite !== "full" && suite !== "motion") {
+  console.error("smoke: --suite must be full or motion");
+  process.exit(2);
+}
+const filter = argOf("filter", "");
+const reducedMotion = process.argv.includes("--reduced-motion");
+const rendererScript = path.resolve(
+  argOf("script", path.join(__dirname, suite === "motion" ? "motion-smoke.js" : "smoke.js")),
+);
+
 const composedScript = path.join(os.tmpdir(), `dizel-smoke-script-${Date.now()}.js`);
 fs.writeFileSync(
   composedScript,
@@ -113,15 +133,36 @@ fs.writeFileSync(
     `window.__SCORECARD_PATH = ${
       hasScorecard ? JSON.stringify(scoredCheckpoint) : "null"
     };\n` +
-    fs.readFileSync(path.join(__dirname, "smoke.js"), "utf8"),
+    `window.__DIZEL_SMOKE_SUITE = ${JSON.stringify(suite)};\n` +
+    `window.__DIZEL_SMOKE_FILTER = ${JSON.stringify(filter)};\n` +
+    `window.__DIZEL_SMOKE_REDUCED = ${JSON.stringify(reducedMotion)};\n` +
+    fs.readFileSync(rendererScript, "utf8"),
 );
+if (sidecarError) {
+  fs.writeFileSync(
+    composedScript,
+    fs.readFileSync(path.join(__dirname, "smoke-sidecar-error.js"), "utf8"),
+  );
+  env.DIZEL_SHOT_DELAY = "3000";
+}
 env.DIZEL_SHOT_JS_FILE = composedScript;
 
 const TIMEOUT_MS = Number(argOf("timeout", "360000"));
 
 console.log("smoke: booting the app…");
 
-const child = spawn(electron, ["."], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+const electronArgs = [
+  ".",
+  "--disable-background-timer-throttling",
+  "--disable-backgrounding-occluded-windows",
+  "--disable-renderer-backgrounding",
+  ...(reducedMotion ? ["--force-prefers-reduced-motion"] : []),
+];
+const child = spawn(electron, electronArgs, {
+  cwd: root,
+  env,
+  stdio: ["ignore", "pipe", "pipe"],
+});
 
 let stdout = "";
 let stderr = "";
@@ -137,6 +178,7 @@ child.on("close", (code) => {
   clearTimeout(timer);
 
   try {
+    fs.rmSync(homeDir, { recursive: true, force: true });
     fs.rmSync(configDir, { recursive: true, force: true });
     fs.rmSync(dataDir, { recursive: true, force: true });
     fs.rmSync(composedScript, { force: true });

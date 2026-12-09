@@ -1,17 +1,21 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { useChat } from "../store/chatStore";
+import type { PlanApproval } from "../types";
 import { Icon } from "./Icon";
 
-/**
- * A plan is reviewed before the model acts on it. This gate is driven by the
- * server's plan event and posts the decision back on the same sidecar.
- */
-export function PlanApprovalDialog() {
+export interface PlanApprovalPanelProps {
+  onEscapeReady: (handler: () => void) => void;
+}
+
+export function PlanApprovalDialog({ onEscapeReady }: PlanApprovalPanelProps) {
   const plan = useChat((s) => s.planApproval);
   const resolve = useChat((s) => s.resolvePlan);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
+  const lastPlan = useRef<PlanApproval | null>(null);
+  if (plan) lastPlan.current = plan;
+  const shownPlan = plan ?? lastPlan.current;
 
   const decide = async (approved: boolean) => {
     if (busyRef.current) return;
@@ -31,67 +35,56 @@ export function PlanApprovalDialog() {
     setBusy(false);
   }, [plan]);
 
-  useEffect(() => {
-    if (!plan) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      void decide(false);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [plan, resolve]);
+  useLayoutEffect(() => {
+    onEscapeReady(() => {
+      if (!busyRef.current) void decide(false);
+    });
+    return () => onEscapeReady(() => undefined);
+  }, [onEscapeReady, decide]);
 
-  if (!plan) return null;
+  if (!shownPlan) return null;
 
   return (
-    <div className="modal-backdrop plan-approval-backdrop">
-      <div
-        className="modal plan-approval"
-        role="dialog"
-        aria-modal="true"
-        aria-label="Plan approval"
-      >
-        <div className="modal-head plan-approval-head">
-          <span className="plan-approval-title">
-            <Icon name="listChecks" size={16} />
-            <h2>Plan approval</h2>
-          </span>
-          {plan.synthetic && <span className="tool-approval-fixture">debug fixture</span>}
-          <span className="tool-approval-kind">{plan.steps.length} steps</span>
-        </div>
-        <div className="plan-approval-body">
-          {plan.task && (
-            <div className="plan-approval-task">
-              <span className="plan-approval-task-label">Task</span>
-              <p>{plan.task}</p>
-            </div>
-          )}
-          <ol className="plan-approval-steps">
-            {plan.steps.map((step, index) => (
-              <li key={`${index}-${step}`}>{step}</li>
-            ))}
-          </ol>
-          <p className="plan-approval-warning">
-            <Icon name="alert" size={13} />
-            <span>The model runs these steps with its tools. Every write still needs your approval.</span>
-          </p>
-        </div>
-        <div className="tool-approval-actions plan-approval-actions">
-          <span className="plan-approval-hint">Esc to discard</span>
-          <button
-            className="btn ghost"
-            disabled={busy}
-            onClick={() => void decide(false)}
-            autoFocus
-          >
-            Discard
-          </button>
-          <button className="btn primary" disabled={busy} onClick={() => void decide(true)}>
-            Execute plan
-          </button>
-        </div>
+    <>
+      <div className="modal-head plan-approval-head">
+        <span className="plan-approval-title">
+          <Icon name="listChecks" size={16} />
+          <h2>Plan approval</h2>
+        </span>
+        {shownPlan.synthetic && <span className="tool-approval-fixture">debug fixture</span>}
+        <span className="tool-approval-kind">{shownPlan.steps.length} steps</span>
       </div>
-    </div>
+      <div className="plan-approval-body">
+        {shownPlan.task && (
+          <div className="plan-approval-task">
+            <span className="plan-approval-task-label">Task</span>
+            <p>{shownPlan.task}</p>
+          </div>
+        )}
+        <ol className="plan-approval-steps">
+          {shownPlan.steps.map((step, index) => (
+            <li key={`${index}-${step}`}>{step}</li>
+          ))}
+        </ol>
+        <p className="plan-approval-warning">
+          <Icon name="alert" size={13} />
+          <span>The model runs these steps with its tools. Every write still needs your approval.</span>
+        </p>
+      </div>
+      <div className="tool-approval-actions plan-approval-actions">
+        <span className="plan-approval-hint">Esc to discard</span>
+        <button
+          className="btn ghost"
+          disabled={busy}
+          onClick={() => void decide(false)}
+          autoFocus
+        >
+          Discard
+        </button>
+        <button className="btn primary" disabled={busy} onClick={() => void decide(true)}>
+          Execute plan
+        </button>
+      </div>
+    </>
   );
 }

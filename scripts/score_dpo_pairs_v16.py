@@ -62,9 +62,12 @@ from training.display_utils import (
 )
 from training.posttrain_common_v16 import (
     load_hf_token_from_dotenv,
-    split_indices,
+    split_records_stable,
 )
-from training.posttrain_data_v16 import normalize_prompt_messages
+from training.posttrain_data_v16 import (
+    normalize_prompt_messages,
+    prompt_hash_for_record,
+)
 
 DEFAULT_REWARD_MODEL = "Skywork/Skywork-Reward-V2-Qwen3-1.7B"
 DEFAULT_INPUT = "data/v16/posttrain/dpo.jsonl"
@@ -938,9 +941,22 @@ def main(argv: Optional[list[str]] = None) -> None:
             "Use a new --scored_output path."
         )
 
-    train_indices, val_indices = split_indices(
-        len(records), args.val_fraction, args.seed
+    # Stable prompt-hash split: the same conversation lands on the same side
+    # in DPO training and in the SFT/KD phases it was derived from.
+    train_split, val_split = split_records_stable(
+        records,
+        args.val_fraction,
+        args.seed,
+        key_fn=lambda record: prompt_hash_for_record(record, "dpo"),
     )
+    train_ids = {id(record) for record in train_split}
+    val_ids = {id(record) for record in val_split}
+    train_indices = [
+        index for index, record in enumerate(records) if id(record) in train_ids
+    ]
+    val_indices = [
+        index for index, record in enumerate(records) if id(record) in val_ids
+    ]
     scored_by_index = {
         int(row["rm_index"]): row for row in scored_rows
     }

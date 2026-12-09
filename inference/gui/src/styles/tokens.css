@@ -16,9 +16,32 @@
   font-display: swap;
 }
 
+/* JetBrains Mono Nerd Font Mono: the terminal face most shells are themed for.
+   The patched build carries the private-use icons (branch marks, prompt
+   chevrons, file glyphs) that plain Cascadia/Consolas render as tofu boxes.
+   "Mono" keeps every glyph one cell wide, which is what xterm measures. */
+@font-face {
+  font-family: "JetBrainsMono NFM";
+  src: url("../assets/fonts/JetBrainsMonoNerdFontMono-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: block;
+}
+
+@font-face {
+  font-family: "JetBrainsMono NFM";
+  src: url("../assets/fonts/JetBrainsMonoNerdFontMono-Bold.ttf") format("truetype");
+  font-weight: 700;
+  font-style: normal;
+  font-display: block;
+}
+
 :root {
   --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
-  --font-mono: "Cascadia Mono", "Consolas", "SF Mono", ui-monospace, monospace;
+  /* The bundled Nerd Font sits behind Cascadia so a machine without it still
+     gets a real terminal face - and so Nerd Font glyphs pasted into a code
+     block are drawn, not boxed. */
+  --font-mono: "Cascadia Mono", "JetBrainsMono NFM", "Consolas", "SF Mono", ui-monospace, monospace;
   --font-display: "Outfit", var(--font-sans);
 
   /* Gemini's reading scale: 17px body on the web. 16px here keeps desktop
@@ -44,9 +67,20 @@
      gets unreadable. */
   --gutter-right: 100px;
   --content-max: 1100px;
+  /* The measure text is set to. The scroll box spans the window so its bar sits
+     at the edge; this is what the lines inside are capped to. */
+  --chat-column: 820px;
 
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
-  --dur: 150ms;
+  --ease-exit: ease-in;
+  --dur: var(--motion-control);
+  --motion-feedback: 120ms;
+  --motion-control: 180ms;
+  --motion-panel: 260ms;
+  --motion-overlay: 320ms;
+  --motion-layout: 420ms;
+  --motion-exit-panel: 190ms;
+  --motion-exit-overlay: 240ms;
 }
 
 /* ── Dark (default) ────────────────────────────────────────────────────── */

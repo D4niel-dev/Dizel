@@ -50,6 +50,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from config import ModelConfig, ModelConfigV15
 from configs.v16_flash import (
     DIZEL_16_FLASH_CONFIG,
+    DIZEL_16_FLASH_QWEN2MOE_CONFIG,
     DizelV16FlashConfig,
     ModelConfigV16Flash,
     PretrainConfigV16Flash,
@@ -59,7 +60,7 @@ from configs.v16_pro import (
     DizelV16ProConfig,
     ModelConfigV16Pro,
 )
-from model.architecture import DizelLM
+from model.architecture import DizelLM, describe_attention
 from training.dataset import build_pretrain_loaders
 from training.display_utils import (
     StepMeter,
@@ -114,6 +115,35 @@ _MISSING = object()
 # ---------------------------------------------------------------------------
 # Small helpers
 # ---------------------------------------------------------------------------
+def compute_routing_alpha(
+    local_step: int,
+    start: float,
+    end: float,
+    delay_steps: int = 0,
+    ramp_steps: int = 0,
+    schedule: str = "cosine",
+) -> float:
+    """Smooth Stage-2 routing unnormalization schedule alpha(t) in [0, 1].
+
+    0.0 = normalized top-k (Preview M1); 1.0 = unnormalized Qwen2-MoE.
+    """
+    a0 = min(max(float(start), 0.0), 1.0)
+    a1 = min(max(float(end), 0.0), 1.0)
+    if ramp_steps <= 0 or abs(a1 - a0) < 1e-12:
+        return a1 if local_step >= max(int(delay_steps), 0) else a0
+    elapsed = int(local_step) - max(int(delay_steps), 0)
+    if elapsed <= 0:
+        return a0
+    if elapsed >= int(ramp_steps):
+        return a1
+    t = elapsed / float(ramp_steps)
+    if (schedule or "cosine").lower() == "cosine":
+        frac = 0.5 * (1.0 - math.cos(math.pi * t))
+    else:
+        frac = t
+    return min(max(a0 + (a1 - a0) * frac, 0.0), 1.0)
+
+
 def _schedule_tag_v16(budget: int, lr: float, min_lr: float, warmup: int) -> str:
     """Stable identifier of a phase's LR schedule (v1.6 namespace)."""
     return (
@@ -334,6 +364,13 @@ def save_checkpoint_v16(
             "aux_loss_coef": float(mc.router_aux_loss_coef),
             "z_loss_coef": float(mc.router_z_loss_coef),
             "dropless": True,
+            "norm_topk_prob": bool(getattr(mc, "norm_topk_prob", True)),
+            "routing_unnorm_alpha": float(
+                getattr(mc, "routing_unnorm_alpha", 0.0)
+            ),
+            "shared_expert_intermediate_size": int(
+                getattr(mc, "shared_expert_intermediate_size", 0) or 0
+            ),
         },
         "scheduler": {
             "type": "cosine_warmup",
@@ -375,6 +412,13 @@ def save_checkpoint_v16(
         "git_commit": ckpt["git_commit"],
         "num_experts": int(mc.num_experts),
         "top_k": int(mc.top_k),
+        "shared_expert_intermediate_size": int(
+            getattr(mc, "shared_expert_intermediate_size", 0) or 0
+        ),
+        "norm_topk_prob": bool(getattr(mc, "norm_topk_prob", True)),
+        "routing_unnorm_alpha": float(
+            getattr(mc, "routing_unnorm_alpha", 0.0)
+        ),
         "arch_version": cfg.preview_slug,
         "release_stage": cfg.release_stage,
     }
@@ -428,6 +472,13 @@ def load_checkpoint_v16(
             mismatches.append(
                 f"{field}: checkpoint={ckpt_value!r} model={model_value!r}"
             )
+    ckpt_sh = _cfg_field(ckpt_cfg, "shared_expert_intermediate_size")
+    ckpt_sh = 0 if ckpt_sh is _MISSING or ckpt_sh is None else int(ckpt_sh)
+    model_sh = int(getattr(model.cfg, "shared_expert_intermediate_size", 0) or 0)
+    if ckpt_sh != model_sh:
+        mismatches.append(
+            f"shared_expert_intermediate_size: checkpoint={ckpt_sh!r} model={model_sh!r}"
+        )
     if mismatches:
         raise ValueError(
             "Checkpoint architecture does not match the model:\n  "
@@ -495,6 +546,9 @@ def load_checkpoint_v16(
         "phase": ckpt.get("phase"),
         "base_checkpoint": ckpt.get("base_checkpoint"),
         "reference_checkpoint": ckpt.get("reference_checkpoint"),
+        "resume_signature": ckpt.get("resume_signature"),
+        "best_acc": ckpt.get("best_acc"),
+        "best_beat_reference": ckpt.get("best_beat_reference"),
         "scheduler": ckpt.get("scheduler"),
         "meta": {
             "config_hash": ckpt.get("config_hash"),
@@ -679,6 +733,7 @@ def train(
     )
     info(f"AMP    : {amp_desc}")
     info(f"Scaler : {'enabled' if scaler.is_enabled() else 'disabled'}")
+    info(f"Attn   : {describe_attention(mc, device)}")
 
     # -- Tokenizer --------------------------------------------------------
     if tokenizer is None:
@@ -801,7 +856,15 @@ def train(
             "Heads": f"{mc.n_heads} (KV {mc.kv_heads})",
             "Vocab": f"{mc.vocab_size:,}",
             "Context": str(mc.context_length),
-            "Experts": f"{mc.num_experts} (top-{mc.top_k}, dropless)",
+            "Experts": (
+                f"{mc.num_experts} (top-{mc.top_k}, dropless"
+                + (
+                    f", +shared {mc.shared_expert_intermediate_size}"
+                    if int(getattr(mc, "shared_expert_intermediate_size", 0) or 0) > 0
+                    else ""
+                )
+                + ")"
+            ),
             "Aux / z coef": f"{mc.router_aux_loss_coef} / {mc.router_z_loss_coef}",
             "Tokens/step": f"{tokens_per_step:,}",
         }
@@ -927,6 +990,11 @@ def train(
             "Steps": f"{pc.max_steps:,} this phase{_resume_note}",
             "Batch": f"{pc.batch_size} x {pc.grad_accum} = "
                      f"{pc.batch_size * pc.grad_accum}",
+            "Loss chunk": (
+                f"{pc.loss_chunk_tokens:,} tok"
+                if int(getattr(pc, "loss_chunk_tokens", 0) or 0) > 0
+                else "off (full logits)"
+            ),
             "LR": f"{pc.lr:.2e} -> {pc.min_lr:.2e}",
             "Warmup": str(pc.warmup_steps),
             "Weight decay": str(pc.weight_decay),
@@ -944,6 +1012,32 @@ def train(
     log_file = open(log_path, "a", newline="", encoding="utf-8")
     csv_writer = csv.writer(log_file)
 
+    has_shared = int(getattr(mc, "shared_expert_intermediate_size", 0) or 0) > 0
+    alpha_start = float(getattr(pc, "routing_alpha_start", 0.0))
+    alpha_end = float(getattr(pc, "routing_alpha_end", 0.0))
+    alpha_delay = int(getattr(pc, "routing_alpha_delay_steps", 0))
+    alpha_ramp = int(getattr(pc, "routing_alpha_ramp_steps", 0))
+    alpha_sched = str(getattr(pc, "routing_alpha_schedule", "cosine"))
+    alpha_schedule_active = (
+        alpha_ramp > 0 or abs(alpha_end - alpha_start) > 1e-12 or alpha_end > 0.0
+    )
+    track_qwen2moe_cols = has_shared or alpha_schedule_active
+
+    if alpha_schedule_active:
+        info(
+            f"Stage-2 routing alpha schedule: {alpha_start:.2f} -> {alpha_end:.2f} "
+            f"({alpha_sched}, delay={alpha_delay:,}, ramp={alpha_ramp:,} steps)"
+        )
+        initial_alpha = compute_routing_alpha(
+            start_step - phase0,
+            alpha_start,
+            alpha_end,
+            alpha_delay,
+            alpha_ramp,
+            alpha_sched,
+        )
+        model.set_routing_alpha(initial_alpha)
+
     header = [
         "step", "tokens_seen",
         "train_ce", "train_aux", "train_z", "train_total",
@@ -952,6 +1046,16 @@ def train(
         "expert_grad_min", "expert_grad_max",
         "tokens_per_sec", "vram_gb", "router_entropy",
     ]
+    if track_qwen2moe_cols:
+        header.extend(
+            [
+                "routing_alpha",
+                "topk_mass",
+                "shared_gate_mean",
+                "shared_out_ratio",
+                "shared_grad_norm",
+            ]
+        )
     for expert_idx in range(mc.num_experts):
         header.extend(
             [
@@ -987,6 +1091,11 @@ def train(
         top2_share,
         val_loss,
         val_bpb,
+        routing_alpha=None,
+        topk_mass=None,
+        shared_gate_mean=None,
+        shared_out_ratio=None,
+        shared_grad_norm=None,
     ) -> None:
         metrics = metrics or {}
         row = [
@@ -1007,6 +1116,16 @@ def train(
             _num(vram_gb, ".3f"),
             _num(router_entropy, ".6f"),
         ]
+        if track_qwen2moe_cols:
+            row.extend(
+                [
+                    _num(routing_alpha, ".4f"),
+                    _num(topk_mass, ".5f"),
+                    _num(shared_gate_mean, ".5f"),
+                    _num(shared_out_ratio, ".5f"),
+                    _num(shared_grad_norm, ".6g"),
+                ]
+            )
         for expert_idx in range(mc.num_experts):
             row.append(_num(share[expert_idx] if share else None, ".6f"))
             row.append(
@@ -1096,7 +1215,7 @@ def train(
             prompt = torch.tensor(
                 [prompt_ids], dtype=torch.long, device=device
             )
-            with torch.no_grad():
+            with torch.no_grad(), amp_ctx:
                 generated = model.generate(
                     prompt, max_new_tokens=5, eos_ids=[]
                 )
@@ -1124,6 +1243,19 @@ def train(
     # -- Main loop --------------------------------------------------------
     while step < target_steps:
         step_started = time.time()
+        local_step_now = step - phase0
+        if alpha_schedule_active:
+            current_alpha = compute_routing_alpha(
+                local_step_now,
+                alpha_start,
+                alpha_end,
+                alpha_delay,
+                alpha_ramp,
+                alpha_sched,
+            )
+            model.set_routing_alpha(current_alpha)
+        else:
+            current_alpha = model.get_routing_alpha()
 
         # Fetch one micro-batch.
         try:
@@ -1147,55 +1279,29 @@ def train(
         # -- Forward / backward over grad_accum micro-steps ---------------
         ce_acc = aux_acc = z_acc = total_acc = None
         expert_acc = top1_acc = top2_acc = None
-        entropy_acc = None
+        entropy_acc = topk_mass_acc = None
+        sh_gate_acc = sh_ratio_acc = None
 
         for micro in range(pc.grad_accum):
             with amp_ctx:
-                _, ce_loss, aux = model(x, y, return_aux=True)
+                _, ce_loss, aux = model(
+                    x, y, return_aux=True,
+                    chunked_loss=pc.loss_chunk_tokens,
+                )
                 total_loss = aux["total_loss"]
                 loss = total_loss / pc.grad_accum
 
-            for name, value in (
-                ("ce", ce_loss),
-                ("aux", aux["aux_loss"]),
-                ("z", aux["z_loss"]),
-                ("total", total_loss),
-            ):
-                if value is None or not bool(torch.isfinite(value).all()):
-                    raise FloatingPointError(
-                        f"Non-finite {name} loss at step {step + 1} "
-                        f"micro {micro + 1}: {value}"
-                    )
-
-            coef_aux = float(mc.router_aux_loss_coef)
-            coef_z = float(mc.router_z_loss_coef)
-            if step >= 3:
-                if coef_aux > 0 and float(aux["aux_loss"].item()) == 0.0:
-                    raise RuntimeError(
-                        f"Router aux loss is exactly zero at step {step + 1} "
-                        f"while router_aux_loss_coef={coef_aux}. A configured "
-                        "loss term must never silently disappear."
-                    )
-                if coef_z > 0 and float(aux["z_loss"].item()) == 0.0:
-                    raise RuntimeError(
-                        f"Router z-loss is exactly zero at step {step + 1} "
-                        f"while router_z_loss_coef={coef_z}. A configured "
-                        "loss term must never silently disappear."
-                    )
-                expected_total = (
-                    ce_loss + coef_aux * aux["aux_loss"] + coef_z * aux["z_loss"]
+            # One device sync per micro-batch, not one per loss term: every
+            # ``.item()``/``bool(tensor)`` drains the queue and stalls the next
+            # micro-step's launches.  Full per-step validation is below.
+            checks = torch.stack(
+                [ce_loss, aux["aux_loss"], aux["z_loss"], total_loss]
+            )
+            if not bool(torch.isfinite(checks).all()):
+                raise FloatingPointError(
+                    f"Non-finite loss at step {step + 1} micro {micro + 1}: "
+                    f"{checks.tolist()}"
                 )
-                if not torch.allclose(
-                    total_loss,
-                    expected_total,
-                    atol=1e-5,
-                    rtol=1e-4,
-                ):
-                    raise RuntimeError(
-                        f"total_loss does not equal ce + aux + z at step "
-                        f"{step + 1}: {float(total_loss.item()):.6f} != "
-                        f"{float(expected_total.item()):.6f}"
-                    )
 
             if scaler.is_enabled():
                 scaler.scale(loss).backward()
@@ -1216,10 +1322,18 @@ def train(
             top1 = aux["top1_counts"].detach().float().sum(dim=0)
             top2 = aux["top2_counts"].detach().float().sum(dim=0)
             entropy = aux["router_entropy"].detach().float().mean()
+            topk_m = aux["topk_mass_mean"].detach().float().mean()
             expert_acc = counts if expert_acc is None else expert_acc + counts
             top1_acc = top1 if top1_acc is None else top1_acc + top1
             top2_acc = top2 if top2_acc is None else top2_acc + top2
             entropy_acc = entropy if entropy_acc is None else entropy_acc + entropy
+            topk_mass_acc = topk_m if topk_mass_acc is None else topk_mass_acc + topk_m
+            if "shared_gate_mean" in aux:
+                sg = aux["shared_gate_mean"].detach().float()
+                sh_gate_acc = sg if sh_gate_acc is None else sh_gate_acc + sg
+            if "shared_out_ratio" in aux:
+                sr = aux["shared_out_ratio"].detach().float()
+                sh_ratio_acc = sr if sh_ratio_acc is None else sh_ratio_acc + sr
 
             if micro + 1 < pc.grad_accum:
                 try:
@@ -1239,6 +1353,36 @@ def train(
                     batch_num = 1
                 x, y = x.to(device), y.to(device)
 
+        # -- Loss invariants, once per optimizer step ----------------------
+        # Checked on the accumulators so the micro loop never has to sync.
+        coef_aux = float(mc.router_aux_loss_coef)
+        coef_z = float(mc.router_z_loss_coef)
+        if step >= 3:
+            if coef_aux > 0 and float(aux_acc.item()) == 0.0:
+                raise RuntimeError(
+                    f"Router aux loss is exactly zero at step {step + 1} "
+                    f"while router_aux_loss_coef={coef_aux}. A configured "
+                    "loss term must never silently disappear."
+                )
+            if coef_z > 0 and float(z_acc.item()) == 0.0:
+                raise RuntimeError(
+                    f"Router z-loss is exactly zero at step {step + 1} "
+                    f"while router_z_loss_coef={coef_z}. A configured "
+                    "loss term must never silently disappear."
+                )
+            mean_total = total_acc / pc.grad_accum
+            mean_expected = (
+                ce_acc + coef_aux * aux_acc + coef_z * z_acc
+            ) / pc.grad_accum
+            if not torch.allclose(
+                mean_total, mean_expected, atol=1e-5, rtol=1e-4
+            ):
+                raise RuntimeError(
+                    f"total_loss does not equal ce + aux + z at step "
+                    f"{step + 1}: {float(mean_total.item()):.6f} != "
+                    f"{float(mean_expected.item()):.6f}"
+                )
+
         # -- Optimizer step -----------------------------------------------
         local_step = step - phase0
         lr = cosine_lr_with_warmup(
@@ -1255,6 +1399,11 @@ def train(
 
         grad_norm = _grad_norm(lambda name: True)
         router_grad_norm = _grad_norm(lambda name: ".router." in name)
+        shared_grad_norm = (
+            _grad_norm(lambda name: ".shared_expert" in name)
+            if has_shared
+            else None
+        )
 
         expert_grad_sq = [None] * mc.num_experts
         for name, param in model.named_parameters():
@@ -1296,6 +1445,17 @@ def train(
         z_val = float(z_acc.item()) / pc.grad_accum
         total_val = float(total_acc.item()) / pc.grad_accum
         entropy_val = float(entropy_acc.item()) / pc.grad_accum
+        topk_mass_val = float(topk_mass_acc.item()) / pc.grad_accum
+        sh_gate_val = (
+            float(sh_gate_acc.item()) / pc.grad_accum
+            if sh_gate_acc is not None
+            else None
+        )
+        sh_ratio_val = (
+            float(sh_ratio_acc.item()) / pc.grad_accum
+            if sh_ratio_acc is not None
+            else None
+        )
 
         counts_total = float(expert_acc.sum().item())
         share = (
@@ -1369,7 +1529,8 @@ def train(
         is_eval = step % pc.eval_interval == 0
         if is_eval:
             val_loss = evaluate(
-                model, val_loader, pc.eval_iters, device, amp_ctx
+                model, val_loader, pc.eval_iters, device, amp_ctx,
+                chunked_loss=pc.loss_chunk_tokens,
             )
             if not math.isfinite(val_loss):
                 raise FloatingPointError(
@@ -1408,6 +1569,11 @@ def train(
                 top2_share=top2_share,
                 val_loss=val_loss,
                 val_bpb=val_bpb,
+                routing_alpha=current_alpha,
+                topk_mass=topk_mass_val,
+                shared_gate_mean=sh_gate_val,
+                shared_out_ratio=sh_ratio_val,
+                shared_grad_norm=shared_grad_norm,
             )
             last_written_step = step
             resume_row_pending = False
@@ -1417,6 +1583,10 @@ def train(
                 f"gn {grad_norm:.2f} rgn {router_grad_norm:.2e} "
                 f"exp {min(share):.1%}-{max(share):.1%}"
             )
+            if track_qwen2moe_cols:
+                extra += f" a={current_alpha:.2f} S={topk_mass_val:.2f}"
+                if sh_gate_val is not None and sh_ratio_val is not None:
+                    extra += f" shg={sh_gate_val:.2f} shr={sh_ratio_val:.2f}"
             meter.update(
                 step=step,
                 loss=total_val,
@@ -1584,6 +1754,7 @@ def _prune_milestones(keep: str, pc, warn) -> None:
 # ---------------------------------------------------------------------------
 PRETRAIN_CONFIGS = {
     "flash": DIZEL_16_FLASH_CONFIG,
+    "flash-qwen2moe": DIZEL_16_FLASH_QWEN2MOE_CONFIG,
     "pro": DIZEL_16_PRO_CONFIG,
 }
 
@@ -1638,8 +1809,31 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tokenizer_model", type=str, default=None)
     parser.add_argument("--local_files_only", action="store_true")
     parser.add_argument("--no_amp", action="store_true")
+    parser.add_argument("--amp_dtype", choices=["float16", "bfloat16"], default=None)
+    parser.add_argument(
+        "--loss_chunk_tokens",
+        type=int,
+        default=None,
+        help="Token chunk for the LM head/CE (default: config; 0 disables).",
+    )
+    parser.add_argument(
+        "--attn_implementation",
+        choices=["auto", "flash", "math"],
+        default=None,
+        help="Attention kernel: auto (default), flash (force on Ampere+ fp16/bf16), or math.",
+    )
     parser.add_argument("--no_gradient_checkpointing", action="store_true")
     parser.add_argument("--no_generation_smoke", action="store_true")
+    parser.add_argument("--shared_expert_intermediate_size", type=int, default=None)
+    parser.add_argument("--routing_alpha_start", type=float, default=None)
+    parser.add_argument("--routing_alpha_end", type=float, default=None)
+    parser.add_argument("--routing_alpha_delay_steps", type=int, default=None)
+    parser.add_argument("--routing_alpha_ramp_steps", type=int, default=None)
+    parser.add_argument(
+        "--routing_alpha_schedule",
+        choices=["cosine", "linear"],
+        default=None,
+    )
     return parser.parse_args()
 
 
@@ -1701,10 +1895,28 @@ def main() -> None:
         cfg.tokenizer.local_files_only = True
     if args.no_amp:
         pc.use_amp = False
+    if args.amp_dtype is not None:
+        pc.amp_dtype = args.amp_dtype
+    if args.attn_implementation is not None:
+        mc.attn_implementation = args.attn_implementation
+    if args.loss_chunk_tokens is not None:
+        pc.loss_chunk_tokens = args.loss_chunk_tokens
     if args.no_gradient_checkpointing:
         pc.gradient_checkpointing = False
     if args.no_generation_smoke:
         pc.generation_smoke = False
+    if args.shared_expert_intermediate_size is not None:
+        mc.shared_expert_intermediate_size = int(args.shared_expert_intermediate_size)
+    if args.routing_alpha_start is not None:
+        pc.routing_alpha_start = float(args.routing_alpha_start)
+    if args.routing_alpha_end is not None:
+        pc.routing_alpha_end = float(args.routing_alpha_end)
+    if args.routing_alpha_delay_steps is not None:
+        pc.routing_alpha_delay_steps = int(args.routing_alpha_delay_steps)
+    if args.routing_alpha_ramp_steps is not None:
+        pc.routing_alpha_ramp_steps = int(args.routing_alpha_ramp_steps)
+    if args.routing_alpha_schedule is not None:
+        pc.routing_alpha_schedule = args.routing_alpha_schedule
 
     train(cfg, resume_from=args.resume)
 

@@ -173,6 +173,44 @@ register_model(ModelEntry(
     status="coming_soon",
 ))
 
+# Dizel v1.6 MoE family (Preview M1 435M, Flash 1.55B, Pro 1.63B)
+try:
+    from configs.v16_flash import PREVIEW_M1_435M_ARCH, ModelConfigV16Flash
+    from configs.v16_pro import ModelConfigV16Pro
+
+    register_model(ModelEntry(
+        name="Dizel 1.6 Preview M1",
+        key="dizel-v1.6-preview",
+        config=ModelConfigV16Flash(**PREVIEW_M1_435M_ARCH),
+        description="435.3M total / 293.7M active 4-expert top-2 dropless MoE (Qwen2.5 vocab).",
+        version="v1.6.0-preview",
+        param_count="~435.3M",
+        is_default=False,
+        status="coming_soon",
+    ))
+    register_model(ModelEntry(
+        name="Dizel 1.6 Flash",
+        key="dizel-v1.6-flash",
+        config=ModelConfigV16Flash(),
+        description="1.55B total / 760M active 10-expert top-4 dropless MoE (Qwen2.5 vocab).",
+        version="v1.6.0-flash",
+        param_count="~1.55B",
+        is_default=False,
+        status="coming_soon",
+    ))
+    register_model(ModelEntry(
+        name="Dizel 1.6 Pro",
+        key="dizel-v1.6-pro",
+        config=ModelConfigV16Pro(),
+        description="1.63B total / 973M active 8-expert top-4 dropless MoE (Qwen2.5 vocab).",
+        version="v1.6.0-pro",
+        param_count="~1.63B",
+        is_default=False,
+        status="coming_soon",
+    ))
+except Exception:
+    pass
+
 
 # ---------------------------------------------------------------------------
 # Quick info

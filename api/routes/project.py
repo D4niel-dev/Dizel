@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path as _Path
 from typing import Any, Dict, List
 
 from fastapi import APIRouter, HTTPException
@@ -54,6 +55,42 @@ def remove_memory(payload: MemoryId) -> Dict[str, bool]:
 @router.post("/memory/clear")
 def clear_memory() -> Dict[str, int]:
     return {"removed": memory_store.clear(project_root=_root())}
+
+
+@router.get("/file")
+def project_file(path: str = "") -> Dict[str, Any]:
+    """Read one workspace file for the preview's Code tab.
+
+    Confined to the project root: a resolved path that escapes it is refused,
+    and very large files are not shipped to the renderer.
+    """
+    root = _Path(_root()).resolve()
+    rel = str(path or "").strip()
+    if not rel:
+        raise HTTPException(status_code=400, detail="A file path is required.")
+    target = (root / rel).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="That path is outside the workspace.")
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="That file does not exist.")
+    if target.stat().st_size > 512_000:
+        raise HTTPException(status_code=413, detail="That file is too large to open here.")
+    text = target.read_text(encoding="utf-8", errors="replace")
+    return {
+        "path": str(target.relative_to(root)).replace("\\", "/"),
+        "text": text,
+        "lines": text.count("\n") + 1,
+    }
+
+
+@router.get("/git/status")
+def git_status(path: str = "") -> Dict[str, Any]:
+    """The branch and working-tree state for the Agent checkout chip."""
+    from dizel_core import git_tools
+
+    return git_tools.repo_status(path or None)
 
 
 @router.get("/git/diff")

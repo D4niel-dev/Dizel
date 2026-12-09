@@ -1,7 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
+import { ContentSwap } from "./ContentSwap";
 import { Icon } from "./Icon";
 import { SessionRow } from "./SessionRow";
+import { useOpenSession } from "../lib/useOpenSession";
+import { usePresence } from "../hooks/usePresence";
 import { useChat } from "../store/chatStore";
 import type { SystemStats, WorkspaceView } from "../types";
 
@@ -44,7 +47,7 @@ function Meter({ value }: { value: number }) {
   const tone = clamped >= 85 ? "hot" : clamped >= 60 ? "warm" : "cool";
   return (
     <div className="meter" aria-hidden="true">
-      <span data-tone={tone} style={{ width: `${clamped}%` }} />
+      <span data-tone={tone} style={{ transform: `scaleX(${clamped / 100})` }} />
     </div>
   );
 }
@@ -157,7 +160,7 @@ function ChatsView() {
 function RisetView() {
   const sessions = useChat((s) => s.sessions);
   const prompts = useChat((s) => s.prompts);
-  const openSession = useChat((s) => s.openSession);
+  const openSessionFor = useOpenSession();
   const [query, setQuery] = useState("");
 
   const needle = query.trim().toLowerCase();
@@ -196,7 +199,7 @@ function RisetView() {
             <button
               key={session.id}
               className="sub-row"
-              onClick={() => void openSession(session.id)}
+              onClick={() => openSessionFor(session.id)}
               title={session.title}
             >
               {session.title}
@@ -219,11 +222,71 @@ function RisetView() {
   );
 }
 
+interface PromptGemProps {
+  prompt: { id: string; title: string; body: string };
+  index: number;
+  removing: boolean;
+  onRemove: () => void;
+  onExited: () => void;
+}
+
+function PromptGem({ prompt, index, removing, onRemove, onExited }: PromptGemProps) {
+  const setDraft = useChat((s) => s.setDraft);
+  const presence = usePresence<HTMLDivElement>(!removing, {
+    enterMs: 180,
+    exitMs: 190,
+    onExited,
+  });
+
+  return (
+    <div
+      {...presence.presenceProps}
+      ref={presence.ref}
+      className={`prompt-gem${removing ? " is-leaving" : ""}`}
+      data-swap-id={prompt.id}
+    >
+      <button
+        type="button"
+        className="prompt-gem-main"
+        onClick={() => setDraft(prompt.body)}
+        title={prompt.body}
+      >
+        <span className={`prompt-gem-icon tone-${index % 4}`}>
+          <Icon name="sparkles" size={16} />
+        </span>
+        <span className="prompt-gem-title">{prompt.title}</span>
+        <span className="prompt-gem-body">{prompt.body}</span>
+        <span className="prompt-gem-use">
+          Use
+          <Icon name="chevronRight" size={11} />
+        </span>
+      </button>
+      <div className="prompt-gem-actions">
+        <button
+          className="sub-icon-btn"
+          onClick={() => void navigator.clipboard.writeText(prompt.body)}
+          title="Copy prompt"
+          aria-label={`Copy ${prompt.title}`}
+        >
+          <Icon name="copy" size={11} />
+        </button>
+        <button
+          className="sub-icon-btn"
+          onClick={onRemove}
+          title="Delete prompt"
+          aria-label={`Delete ${prompt.title}`}
+        >
+          <Icon name="close" size={11} />
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function LibraryView() {
   const prompts = useChat((s) => s.prompts);
   const addPrompt = useChat((s) => s.addPrompt);
   const removePrompt = useChat((s) => s.removePrompt);
-  const setDraft = useChat((s) => s.setDraft);
 
   const [open, setOpen] = useState(false);
   const [title, setTitle] = useState("");
@@ -232,14 +295,6 @@ function LibraryView() {
 
   const removeWithMotion = (id: string) => {
     setRemoving((current) => new Set(current).add(id));
-    window.setTimeout(() => {
-      removePrompt(id);
-      setRemoving((current) => {
-        const next = new Set(current);
-        next.delete(id);
-        return next;
-      });
-    }, 200);
   };
 
   return (
@@ -296,42 +351,21 @@ function LibraryView() {
 
       <div className="prompt-grid">
         {prompts.map((prompt, index) => (
-          <div key={prompt.id} className={removing.has(prompt.id) ? "prompt-gem is-leaving" : "prompt-gem"}>
-            <button
-              type="button"
-              className="prompt-gem-main"
-              onClick={() => setDraft(prompt.body)}
-              title={prompt.body}
-            >
-              <span className={`prompt-gem-icon tone-${index % 4}`}>
-                <Icon name="sparkles" size={16} />
-              </span>
-              <span className="prompt-gem-title">{prompt.title}</span>
-              <span className="prompt-gem-body">{prompt.body}</span>
-              <span className="prompt-gem-use">
-                Use
-                <Icon name="chevronRight" size={11} />
-              </span>
-            </button>
-            <div className="prompt-gem-actions">
-              <button
-                className="sub-icon-btn"
-                onClick={() => void navigator.clipboard.writeText(prompt.body)}
-                title="Copy prompt"
-                aria-label={`Copy ${prompt.title}`}
-              >
-                <Icon name="copy" size={11} />
-              </button>
-              <button
-                className="sub-icon-btn"
-                onClick={() => removeWithMotion(prompt.id)}
-                title="Delete prompt"
-                aria-label={`Delete ${prompt.title}`}
-              >
-                <Icon name="close" size={11} />
-              </button>
-            </div>
-          </div>
+          <PromptGem
+            key={prompt.id}
+            prompt={prompt}
+            index={index}
+            removing={removing.has(prompt.id)}
+            onRemove={() => removeWithMotion(prompt.id)}
+            onExited={() => {
+              removePrompt(prompt.id);
+              setRemoving((current) => {
+                const next = new Set(current);
+                next.delete(prompt.id);
+                return next;
+              });
+            }}
+          />
         ))}
       </div>
     </>
@@ -406,25 +440,32 @@ function MonitorView() {
 export function SecondarySidebar() {
   const view = useChat((s) => s.workspaceView);
   const close = useChat((s) => s.closeWorkspace);
+  const lastView = useRef<WorkspaceView | null>(view);
+  if (view) lastView.current = view;
+  const shownView = lastView.current;
+  const presence = usePresence<HTMLElement>(Boolean(view), {
+    enterMs: 260,
+    exitMs: 190,
+  });
 
-  if (!view) return null;
+  if (!presence.mounted || !shownView) return null;
 
   return (
-    <aside className="subsidebar">
+    <aside {...presence.presenceProps} ref={presence.ref} className="subsidebar">
       <header className="sub-head">
-        <h2>{TITLES[view]}</h2>
+        <h2>{TITLES[shownView]}</h2>
         <button className="sub-icon-btn" onClick={close} title="Close panel">
           <Icon name="close" size={13} />
         </button>
       </header>
 
-      <div className="sub-body" key={view}>
-        {view === "Chats" && <ChatsView />}
-        {view === "Riset" && <RisetView />}
-        {view === "Library" && <LibraryView />}
-        {view === "Monitor" && <MonitorView />}
+      <ContentSwap swapKey={shownView} className="sub-body">
+        {shownView === "Chats" && <ChatsView />}
+        {shownView === "Riset" && <RisetView />}
+        {shownView === "Library" && <LibraryView />}
+        {shownView === "Monitor" && <MonitorView />}
 
-        {view === "Image" && (
+        {shownView === "Image" && (
           <Empty
             icon="image"
             title="Image gallery"
@@ -432,8 +473,8 @@ export function SecondarySidebar() {
             hint="Attachments are text-only for now — this fills in once vision lands."
           />
         )}
-        {view === "Archived" && <ArchivedView />}
-        {view === "Presentation" && (
+        {shownView === "Archived" && <ArchivedView />}
+        {shownView === "Presentation" && (
           <Empty
             icon="file"
             title="Presentations"
@@ -441,7 +482,7 @@ export function SecondarySidebar() {
             hint="Not implemented yet — the desktop app doesn't generate slides either."
           />
         )}
-      </div>
+      </ContentSwap>
     </aside>
   );
 }

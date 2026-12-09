@@ -1,10 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 
+import { ContentSwap } from "./ContentSwap";
+import { EvaluationPanel } from "./EvaluationPanel";
 import { Icon } from "./Icon";
+import { SettingsSkeleton } from "./SettingsSkeleton";
 import type { IconName } from "./Icon";
 import { Logo } from "./Logo";
 import { McpSettings } from "./McpSettings";
 import { ProviderAvatar } from "./ProviderAvatar";
+import { ProviderConnectDialog } from "./ProviderConnectDialog";
 import { Segmented } from "./Segmented";
 import { Row, Section, Switch } from "./settingsUi";
 import { useUpdates } from "../hooks/useUpdates";
@@ -22,12 +26,22 @@ import type {
   ProviderInfo,
 } from "../types";
 
-const TABS = ["Chat", "MCP", "Model", "Appearance", "Speech", "Shortcuts", "About"] as const;
+const TABS = [
+  "Chat",
+  "MCP",
+  "Model",
+  "Evaluation",
+  "Appearance",
+  "Speech",
+  "Shortcuts",
+  "About",
+] as const;
 
 const TAB_ICONS: Record<(typeof TABS)[number], IconName> = {
   Chat: "chat",
   MCP: "plug",
   Model: "sparkles",
+  Evaluation: "compare",
   Appearance: "image",
   Speech: "mic",
   Shortcuts: "keyboard",
@@ -39,6 +53,7 @@ const TAB_HINTS: Record<Tab, string> = {
   Chat: "Checkpoint, provider, prompt and sampling",
   MCP: "Tool servers, timeouts and limits",
   Model: "Response budgets and what this build actually is",
+  Evaluation: "Scorecards, charts and side-by-side model comparison",
   Appearance: "Theme and how messages are displayed",
   Speech: "Dictation model, language and decoding",
   Shortcuts: "Keyboard bindings and composer habits",
@@ -71,7 +86,8 @@ const DEFAULT_SAMPLING: Sampling = {
   top_k: 60,
   top_p: 0.9,
   repetition_penalty: 1.2,
-  max_new_tokens: 512,
+  // 0 = size the reply to the model; a number is an explicit ceiling.
+  max_new_tokens: 0,
 };
 
 interface TokenBudget {
@@ -238,7 +254,7 @@ function ProjectContextSettings() {
   );
 }
 
-export function SettingsDialog() {
+export function SettingsPanel() {
   const open = useChat((s) => s.settingsOpen);
   const verbosity = useChat((s) => s.verbosity);
   const setVerbosity = useChat((s) => s.setVerbosity);
@@ -265,17 +281,24 @@ export function SettingsDialog() {
   const [tab, setTab] = useState<Tab>("Chat");
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
+  /** Dizel-only training phase / checkpoint markers in the model picker. */
+  const [showCheckpointDetails, setShowCheckpointDetails] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [confirmCache, setConfirmCache] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
 
   // Chat
   const [checkpoint, setCheckpoint] = useState("");
+  /** What the checkpoint field held when the panel opened. Saving an untouched
+   *  field must not reload a local model over the provider being used. */
+  const openedCheckpoint = useRef("");
   const [device, setDevice] = useState("cpu");
   const [cudaAvailable, setCudaAvailable] = useState(false);
   const [ggufFormat, setGgufFormat] = useState("auto");
   const [systemPrompt, setSystemPrompt] = useState("");
   const [sampling, setSampling] = useState<Sampling>(DEFAULT_SAMPLING);
+  // What "auto" resolves to for the model in hand, so the row can say it.
+  const autoReply = useChat((s) => s.status?.model_info?.auto_output_tokens);
   const [navOpen, setNavOpen] = useState(true);
   const [scrolled, setScrolled] = useState(false);
   const [tools, setTools] = useState<api.ToolState | null>(null);
@@ -283,22 +306,12 @@ export function SettingsDialog() {
   const [budget, setBudget] = useState<TokenBudget>(DEFAULT_BUDGET);
   const [hardCap, setHardCap] = useState("0");
   const [personas, setPersonas] = useState<Record<string, string>>({});
-  const [ollamaUrl, setOllamaUrl] = useState("http://localhost:11434");
 
   // Providers
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [activeProvider, setActiveProvider] = useState("local");
-  const [apiKey, setApiKey] = useState("");
-  const [apiModel, setApiModel] = useState("");
-  const [keyStatus, setKeyStatus] = useState<string | null>(null);
-  const [ollamaModels, setOllamaModels] = useState<{ id: string; name: string }[]>([]);
-  const [ollamaError, setOllamaError] = useState<string | null>(null);
-  const [customName, setCustomName] = useState("");
-  const [customUrl, setCustomUrl] = useState("");
-  const [customModels, setCustomModels] = useState<{ id: string; name: string }[]>([]);
-  const [customError, setCustomError] = useState<string | null>(null);
-  const [loadingModels, setLoadingModels] = useState(false);
-  const [activating, setActivating] = useState(false);
+  /** The provider whose connect dialog is open, if any. */
+  const [providerModal, setProviderModal] = useState<ProviderInfo | null>(null);
 
   // Appearance
   const [theme, setTheme] = useState<ThemeName>(currentTheme);
@@ -336,6 +349,7 @@ export function SettingsDialog() {
     "rounded",
   );
   const [showModelTag, setShowModelTag] = useState(false);
+  const [modelPillCollapse, setModelPillCollapse] = useState(false);
   const [typingAnimation, setTypingAnimation] = useState<
     "off" | "fast" | "smooth" | "cinematic"
   >("smooth");
@@ -346,7 +360,6 @@ export function SettingsDialog() {
   const [stopGenerationHotkey, setStopGenerationHotkey] = useState(true);
   const toggleDebug = useChat((s) => s.toggleDebug);
   const [providerLimits, setProviderLimits] = useState<Record<string, number>>({});
-  const [routerBlock, setRouterBlock] = useState<Record<string, unknown>>({});
   const familyClicks = useRef(0);
   const familyTimer = useRef<number | null>(null);
 
@@ -442,7 +455,10 @@ export function SettingsDialog() {
     setConfirmCache(false);
     setConfirmReset(false);
 
-    Promise.all([
+    // One retry: opening Settings right after launch can beat the sidecar, and
+    // a swallowed rejection used to leave every section blank with no way back.
+    const load = (attempt: number) => {
+      Promise.all([
       api.getConfig(),
       api.listProviders(),
       api.getModelFacts().catch(() => null),
@@ -452,7 +468,9 @@ export function SettingsDialog() {
         if (cancelled) return;
         const cfg = config as AppConfig;
 
-        setCheckpoint(typeof cfg.checkpoint === "string" ? cfg.checkpoint : "");
+        const savedCheckpoint = typeof cfg.checkpoint === "string" ? cfg.checkpoint : "";
+        setCheckpoint(savedCheckpoint);
+        openedCheckpoint.current = savedCheckpoint;
         setDevice(typeof cfg.device === "string" ? cfg.device : "cpu");
         setCudaAvailable(Boolean(defaults?.cuda_available));
         setSystemPrompt(typeof cfg.system_prompt === "string" ? cfg.system_prompt : "");
@@ -514,12 +532,19 @@ export function SettingsDialog() {
         setReduceTransparency(prefs.reduceTransparency);
         setMessageCorners(prefs.messageCorners);
         setShowModelTag(prefs.showModelTag);
+        setModelPillCollapse(prefs.modelPillCollapse);
         setTypingAnimation(prefs.typingAnimation);
         setAutoFocusComposer(prefs.autoFocusComposer);
         setEscapeClearsDraft(prefs.escapeClearsDraft);
         setArrowUpEditsLast(prefs.arrowUpEditsLast);
         setCopyLastReplyHotkey(prefs.copyLastReplyHotkey);
         setStopGenerationHotkey(prefs.stopGenerationHotkey);
+
+        const labels = ((cfg as Record<string, unknown>).model_labels ?? {}) as Record<
+          string,
+          unknown
+        >;
+        setShowCheckpointDetails(labels.show_details === true);
 
         const nova = ((cfg as Record<string, unknown>).nova ?? {}) as Record<string, unknown>;
         setWhisperSize((nova.model_size as string) ?? "base");
@@ -537,14 +562,8 @@ export function SettingsDialog() {
         setProviders(providerList);
         const active = providerList.find((provider) => provider.active);
         setActiveProvider(active?.slug ?? "local");
-        setApiModel(active?.model ?? "");
-        setApiKey("");
-        setKeyStatus(null);
 
         const router = ((cfg as Record<string, unknown>).api_router ?? {}) as Record<string, unknown>;
-        const routerRest = { ...router };
-        delete routerRest.context_length;
-        setRouterBlock(routerRest);
         const savedLimits = (router.provider_limits ?? {}) as Record<string, unknown>;
         const limits: Record<string, number> = {};
         for (const [slug, value] of Object.entries(savedLimits)) {
@@ -552,17 +571,30 @@ export function SettingsDialog() {
           if (Number.isFinite(number) && number > 0) limits[slug] = number;
         }
         setProviderLimits(limits);
-        setOllamaUrl((router.ollama_url as string) || "http://localhost:11434");
-        setCustomName((router.custom_name as string) ?? "");
-        setCustomUrl((router.custom_url as string) ?? "");
         setFacts(modelFacts);
 
       })
-      .catch(() => undefined)
-      .finally(() => {
+      .then(() => {
         window.clearTimeout(watchdog);
         setLoading(false);
+      })
+      .catch((error) => {
+        if (cancelled) return;
+        if (attempt === 0) {
+          window.setTimeout(() => {
+            if (!cancelled) load(1);
+          }, 900);
+          return;
+        }
+        window.clearTimeout(watchdog);
+        setLoading(false);
+        setNotice(
+          `Could not read settings — ${(error as Error).message}. Close and reopen this panel.`,
+        );
       });
+    };
+
+    load(0);
 
     return () => {
       cancelled = true;
@@ -570,30 +602,24 @@ export function SettingsDialog() {
     };
   }, [open, currentTheme, prefs]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") close();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [open, close]);
-
-  if (!open) return null;
-
   const browse = async () => {
     const paths = await window.dizel?.pickFiles("checkpoint");
     if (paths && paths.length > 0) setCheckpoint(paths[0]);
   };
 
-  const submit = () => {
-    void save({
-      checkpoint,
+  const submit = async () => {
+    // Only a checkpoint the reader actually changed is sent. Sending the field
+    // back unchanged made "Save & close" load a local model on top of the
+    // provider that was just selected — the loader then said "building Dizel".
+    const checkpointChanged = checkpoint !== openedCheckpoint.current;
+    await save({
+      ...(checkpointChanged ? { checkpoint } : {}),
       device,
       system_prompt: systemPrompt,
       sampling,
       token_budget: { ...budget, hard_output_limit: Math.max(0, Number(hardCap) || 0) },
       advanced: { gguf_chat_format: ggufFormat },
+      model_labels: { show_details: showCheckpointDetails },
       appearance: {
         theme,
         color_mode: theme,
@@ -630,6 +656,7 @@ export function SettingsDialog() {
         reduce_transparency: reduceTransparency,
         message_corners: messageCorners,
         show_model_tag: showModelTag,
+        model_pill_collapse: modelPillCollapse,
         typing_animation: typingAnimation,
         auto_focus_composer: autoFocusComposer,
         escape_clears_draft: escapeClearsDraft,
@@ -637,12 +664,15 @@ export function SettingsDialog() {
         copy_last_reply_hotkey: copyLastReplyHotkey,
         stop_generation_hotkey: stopGenerationHotkey,
       },
+      // Only what this panel actually edits. Spreading the router block back
+      // would rewrite `provider`, `model` and the custom URL from the snapshot
+      // taken when the panel opened — silently undoing the connect dialog.
       api_router: {
-        ...routerBlock,
+        // Choosing a checkpoint means using it, so the provider follows.
+        ...(checkpointChanged ? { provider: "local" } : {}),
         provider_limits: Object.fromEntries(
           Object.entries(providerLimits).filter(([, value]) => Number(value) > 0),
         ),
-        ollama_url: ollamaUrl.trim() || "http://localhost:11434",
       },
       nova: {
         model_size: whisperSize,
@@ -656,6 +686,7 @@ export function SettingsDialog() {
         no_speech_threshold: noSpeechThreshold,
       },
     });
+
   };
 
   const clearChats = async () => {
@@ -777,9 +808,9 @@ export function SettingsDialog() {
         verbosity: DEFAULT_BUDGET.verbosity,
       }));
       setHardCap("0");
-      setOllamaUrl("http://localhost:11434");
     }
     if (tab === "Model") {
+      setShowCheckpointDetails(false);
       setBudget((prev) => ({
         ...prev,
         chat_budget: DEFAULT_BUDGET.chat_budget,
@@ -843,108 +874,23 @@ export function SettingsDialog() {
   const gridProviders = providers.filter((provider) => provider.slug !== "custom");
   const customProvider = providers.find((provider) => provider.slug === "custom");
 
-  const chooseProvider = (provider: ProviderInfo) => {
-    setActiveProvider(provider.slug);
-    setApiModel(provider.model);
-    setApiKey("");
-    setKeyStatus(null);
-    setOllamaError(null);
-
-    if (provider.slug === "ollama") void loadOllamaModels(provider.model);
-    // Local needs no configuration, so selecting it can switch straight away.
-    if (provider.slug === "local") void activate("local", "");
-  };
-
-  const activate = async (
-    slug: string,
-    model: string,
-    key = "",
-    custom?: { name: string; url: string },
-  ) => {
-    setActivating(true);
-    setKeyStatus(null);
-    try {
-      await api.setProviderKey(slug, key, model, custom);
-      setProviders(await api.listProviders());
-      setKeyStatus("Active.");
-      await refreshStatus();
-    } catch (error) {
-      setKeyStatus((error as Error).message);
-    } finally {
-      setActivating(false);
-    }
-  };
-
   /**
-   * Custom providers are built from a name + base URL, so they can't be
-   * activated until those exist. Save them, then pull the model list from the
-   * endpoint and activate with the first model.
+   * A card is a door, not a form. Connecting and choosing a model happen in the
+   * dialog; Local has nothing to configure, so it switches straight away.
    */
-  const connectCustom = async () => {
-    setActivating(true);
-    setKeyStatus(null);
-    setCustomError(null);
-    const custom = { name: customName.trim() || "Custom Provider", url: customUrl.trim() };
-
-    try {
-      await api.setProviderKey("custom", apiKey, apiModel, custom);
-      const { models } = await api.listProviderModels("custom");
-      setCustomModels(models);
-
-      if (models.length > 0) {
-        setApiModel(models[0].id);
-        await api.setProviderKey("custom", apiKey, models[0].id, custom);
-        setKeyStatus(`Connected · ${models.length} model${models.length === 1 ? "" : "s"}`);
-      } else {
-        setKeyStatus("Connected, but the endpoint listed no models.");
-      }
-
-      setProviders(await api.listProviders());
-      await refreshStatus();
-    } catch (error) {
-      setCustomModels([]);
-      setCustomError((error as Error).message);
-    } finally {
-      setActivating(false);
+  const openProvider = (provider: ProviderInfo) => {
+    setActiveProvider(provider.slug);
+    if (provider.slug === "local") {
+      void api
+        .setProviderKey("local", "", "")
+        .then(async () => {
+          setProviders(await api.listProviders());
+          await refreshStatus();
+        })
+        .catch((error: Error) => setNotice(error.message));
+      return;
     }
-  };
-
-  const loadOllamaModels = async (preferred = "") => {
-    setLoadingModels(true);
-    setOllamaError(null);
-    try {
-      const { models: found } = await api.listProviderModels("ollama");
-      setOllamaModels(found);
-      if (found.length === 0) {
-        setOllamaError("Ollama is running but has no models — try `ollama pull llama3.2`.");
-      } else if (!found.some((model) => model.id === preferred)) {
-        setApiModel(found[0].id);
-      }
-    } catch (error) {
-      setOllamaModels([]);
-      setOllamaError((error as Error).message);
-    } finally {
-      setLoadingModels(false);
-    }
-  };
-
-  const applyOllamaUrl = async () => {
-    const url = ollamaUrl.trim() || "http://localhost:11434";
-    setActivating(true);
-    setKeyStatus(null);
-    try {
-      const next = { ...routerBlock, ollama_url: url };
-      await api.saveConfig({ api_router: next });
-      await api.reloadSettings();
-      setRouterBlock(next);
-      setOllamaUrl(url);
-      await loadOllamaModels(apiModel);
-      setKeyStatus("Server URL saved.");
-    } catch (error) {
-      setKeyStatus((error as Error).message);
-    } finally {
-      setActivating(false);
-    }
+    setProviderModal(provider);
   };
 
   const providerCard = (provider: ProviderInfo, wide = false) => (
@@ -957,8 +903,12 @@ export function SettingsDialog() {
       ]
         .filter(Boolean)
         .join(" ")}
-      onClick={() => chooseProvider(provider)}
-      title={provider.name}
+      onClick={() => openProvider(provider)}
+      title={
+        provider.active
+          ? `${provider.name} — connected`
+          : `Connect ${provider.name}`
+      }
     >
       <ProviderAvatar
         avatar={provider.avatar}
@@ -966,6 +916,7 @@ export function SettingsDialog() {
         size={wide ? 18 : 26}
       />
       <span>{provider.name}</span>
+      {provider.active && <i className="provider-card-live" aria-label="Connected" />}
     </button>
   );
 
@@ -1030,11 +981,7 @@ export function SettingsDialog() {
   );
 
   return (
-    <div
-      className="modal-backdrop"
-      onMouseDown={(event) => event.target === event.currentTarget && close()}
-    >
-      <div className="modal settings-modal" role="dialog" aria-modal="true" aria-label="Settings">
+    <>
         <header className="set-titlebar">
           <div className="set-titlebar-side">
             <button
@@ -1091,12 +1038,10 @@ export function SettingsDialog() {
               </div>
             )}
 
-            {loading ? (
-              <div className="modal-loading">
-                <span className="mini-spin" />
-                Reading settings…
-              </div>
-            ) : (
+            <ContentSwap swapKey={tab} className="set-content-swap">
+              {loading ? (
+                <SettingsSkeleton />
+              ) : (
               <>
                 {tab === "Chat" && (
                   <>
@@ -1164,7 +1109,10 @@ export function SettingsDialog() {
                       </Row>
                     </Section>
 
-                    <Section title="Provider" hint="Where answers come from — local model or a cloud API.">
+                    <Section
+                      title="Provider"
+                      hint="Where answers come from. Click a card to connect it and choose its model."
+                    >
                       <div className="provider-wrap">
                         <div className="provider-grid">
                           {gridProviders.map((provider) => providerCard(provider))}
@@ -1172,162 +1120,6 @@ export function SettingsDialog() {
                         {customProvider && providerCard(customProvider, true)}
                       </div>
 
-                      {selected && selected.slug === "ollama" && (
-                        <div className="key-panel">
-                          <div className="key-fields">
-                            <select
-                              className="set-select grow"
-                              value={apiModel}
-                              disabled={loadingModels || ollamaModels.length === 0}
-                              onChange={(event) => setApiModel(event.target.value)}
-                            >
-                              {loadingModels && <option value="">Looking for models…</option>}
-                              {!loadingModels && ollamaModels.length === 0 && (
-                                <option value="">No models found</option>
-                              )}
-                              {ollamaModels.map((model) => (
-                                <option key={model.id} value={model.id}>
-                                  {model.name}
-                                </option>
-                              ))}
-                            </select>
-                            <button
-                              className="btn small"
-                              onClick={() => void loadOllamaModels(apiModel)}
-                              disabled={loadingModels}
-                            >
-                              Refresh
-                            </button>
-                            <button
-                              className="btn small primary"
-                              onClick={() => void activate("ollama", apiModel)}
-                              disabled={!apiModel || activating}
-                            >
-                              Use Ollama
-                            </button>
-                          </div>
-                          <div className="key-fields">
-                            <input
-                              className="set-input grow"
-                              value={ollamaUrl}
-                              onChange={(event) => setOllamaUrl(event.target.value)}
-                              placeholder="http://localhost:11434"
-                              spellCheck={false}
-                              aria-label="Ollama server URL"
-                            />
-                            <button
-                              className="btn small"
-                              onClick={() => void applyOllamaUrl()}
-                              disabled={activating}
-                            >
-                              Apply URL
-                            </button>
-                          </div>
-                          <small className={ollamaError ? "is-error" : undefined}>
-                            {ollamaError ??
-                              `Talks to ${ollamaUrl.trim() || "http://localhost:11434"} — start it with \`ollama serve\`.`}
-                            {keyStatus && <b className="key-status"> {keyStatus}</b>}
-                          </small>
-                        </div>
-                      )}
-
-                      {selected && selected.slug === "custom" && (
-                        <div className="key-panel">
-                          <div className="key-fields">
-                            <input
-                              className="set-input"
-                              value={customName}
-                              onChange={(event) => setCustomName(event.target.value)}
-                              placeholder="Provider name (e.g. OpenRouter)"
-                              spellCheck={false}
-                            />
-                            <input
-                              className="set-input"
-                              value={customUrl}
-                              onChange={(event) => setCustomUrl(event.target.value)}
-                              placeholder="https://openrouter.ai/api/v1"
-                              spellCheck={false}
-                            />
-                          </div>
-                          <div className="key-fields">
-                            <input
-                              className="set-input"
-                              type="password"
-                              value={apiKey}
-                              onChange={(event) => setApiKey(event.target.value)}
-                              placeholder="API key"
-                              spellCheck={false}
-                            />
-                            {customModels.length > 0 ? (
-                              <select
-                                className="set-select grow"
-                                value={apiModel}
-                                onChange={(event) => setApiModel(event.target.value)}
-                              >
-                                {customModels.map((model) => (
-                                  <option key={model.id} value={model.id}>
-                                    {model.id}
-                                  </option>
-                                ))}
-                              </select>
-                            ) : (
-                              <input
-                                className="set-input"
-                                value={apiModel}
-                                onChange={(event) => setApiModel(event.target.value)}
-                                placeholder="model id (optional)"
-                                spellCheck={false}
-                              />
-                            )}
-                            <button
-                              className="btn small primary"
-                              onClick={() => void connectCustom()}
-                              disabled={!customUrl.trim() || activating}
-                            >
-                              {activating ? "Connecting…" : "Save & connect"}
-                            </button>
-                          </div>
-                          <small className={customError ? "is-error" : undefined}>
-                            {customError ??
-                              "Any OpenAI-compatible endpoint. The base URL usually ends in /v1; models are pulled automatically."}
-                            {keyStatus && <b className="key-status"> {keyStatus}</b>}
-                          </small>
-                        </div>
-                      )}
-
-                      {selected && selected.requires_key && selected.slug !== "custom" && (
-                        <div className="key-panel">
-                          <div className="key-fields">
-                            <input
-                              className="set-input"
-                              type="password"
-                              value={apiKey}
-                              onChange={(event) => setApiKey(event.target.value)}
-                              placeholder={`${selected.name} API key`}
-                              spellCheck={false}
-                            />
-                            <input
-                              className="set-input"
-                              value={apiModel}
-                              onChange={(event) => setApiModel(event.target.value)}
-                              placeholder="model id (optional)"
-                              spellCheck={false}
-                            />
-                            <button
-                              className="btn small primary"
-                              onClick={() => void activate(activeProvider, apiModel, apiKey)}
-                              disabled={activating}
-                            >
-                              Save key
-                            </button>
-                          </div>
-                          <small>
-                            Stored encrypted in <code>.dizel/settings.json</code> and applied
-                            immediately.
-                            {keyStatus && <b className="key-status"> {keyStatus}</b>}
-                          </small>
-                        </div>
-                      )}
                     </Section>
 
                     <Section
@@ -1336,7 +1128,7 @@ export function SettingsDialog() {
                           ? `Usage limit · ${selected.name}`
                           : "Usage limit"
                       }
-                      hint="Context window used for the usage meter and reply budget. Providers don't report their own — each vendor starts at its typical window."
+                      hint="Context window for the usage meter and reply budget. Read from the provider when it reports one; set a number to override it."
                     >
                       {!selected || selected.slug === "local" ? (
                         <Row
@@ -1350,7 +1142,7 @@ export function SettingsDialog() {
                           label={`${selected.name} limit`}
                           hint={
                             selected.context_limit
-                              ? `Default ${selected.context_limit.toLocaleString()} tokens`
+                              ? `${selected.context_detected ? "Detected" : "Assumed"} ${selected.context_limit.toLocaleString()} tokens`
                               : undefined
                           }
                         >
@@ -1443,6 +1235,25 @@ export function SettingsDialog() {
                           onChange={() => {
                             void api
                               .setTools(!tools?.enabled)
+                              .then(setTools)
+                              .catch(() => undefined);
+                          }}
+                        />
+                      </Row>
+                      <Row
+                        label="Compact tool list"
+                        hint={
+                          tools?.compact
+                            ? "Six core tools only — small local models stall on the full menu"
+                            : "All tools offered; a small local model may answer with nothing"
+                        }
+                      >
+                        <Switch
+                          checked={Boolean(tools?.compact)}
+                          label="Compact tool list"
+                          onChange={() => {
+                            void api
+                              .setTools(Boolean(tools?.enabled), !tools?.compact)
                               .then(setTools)
                               .catch(() => undefined);
                           }}
@@ -1616,7 +1427,34 @@ export function SettingsDialog() {
                       {slider("repetition_penalty", "Repetition penalty", 1, 2, 0.01, (v) =>
                         v.toFixed(2),
                       )}
-                      {slider("max_new_tokens", "Max new tokens", 32, 2048, 32, (v) => String(v))}
+                      <Row
+                        label="Max reply length"
+                        hint={
+                          sampling.max_new_tokens > 0
+                            ? "An explicit ceiling in tokens. 0 sizes it to the model instead."
+                            : `Auto — a quarter of this model's window${
+                                autoReply ? `, ${autoReply.toLocaleString()} tokens` : ""
+                              }. Enter a number to cap it.`
+                        }
+                      >
+                        <input
+                          className="set-number"
+                          type="number"
+                          min={0}
+                          max={65536}
+                          step={256}
+                          value={sampling.max_new_tokens}
+                          aria-label="Maximum new tokens per reply"
+                          onChange={(event) => {
+                            const next = Number(event.target.value);
+                            setSampling((prev) => ({
+                              ...prev,
+                              max_new_tokens:
+                                Number.isFinite(next) && next > 0 ? Math.round(next) : 0,
+                            }));
+                          }}
+                        />
+                      </Row>
                     </Section>
                   </>
                 )}
@@ -1625,6 +1463,24 @@ export function SettingsDialog() {
 
                 {tab === "Model" && (
                   <>
+                    <Section
+                      title="Checkpoint names"
+                      hint="Dizel checkpoints only: add training phase and checkpoint markers to their names in the model switcher. Other model families keep their upstream names."
+                    >
+                      <Row
+                        label="Show training details"
+                        hint="e.g. Dizel 1.6 Preview → Dizel 1.6 Preview (SFT · M1 · Best)"
+                      >
+                        <Switch
+                          checked={showCheckpointDetails}
+                          label="Show training details in checkpoint names"
+                          onChange={() =>
+                            setShowCheckpointDetails((value) => !value)
+                          }
+                        />
+                      </Row>
+                    </Section>
+
                     <Section
                       title="Response budgets"
                       hint="Base tokens per task type — the classifier picks one for each prompt, then verbosity scales it."
@@ -1733,6 +1589,8 @@ export function SettingsDialog() {
                     </Section>
                   </>
                 )}
+
+                {tab === "Evaluation" && <EvaluationPanel />}
 
                 {tab === "Appearance" && (
                   <>
@@ -1912,7 +1770,13 @@ export function SettingsDialog() {
                       />
                     </Section>
 
-                    <Section title="Layout" hint="How the transcript fills the window.">
+                    <Section title="Layout" hint="How the window and transcript are arranged.">
+                      <ToggleRow
+                        label="Collapse model pill when ready"
+                        hint="The status bar toggle slides into its place once the model loads."
+                        checked={modelPillCollapse}
+                        onChange={setModelPillCollapse}
+                      />
                       <Row label="Message width" hint="How wide the conversation runs">
                         <Select
                           value={messageWidth}
@@ -2341,7 +2205,7 @@ export function SettingsDialog() {
                                 aria-valuenow={update.progress}
                                 aria-label="Update download progress"
                               >
-                                <span style={{ width: `${update.progress}%` }} />
+                                <span style={{ transform: `scaleX(${update.progress / 100})` }} />
                               </div>
                             )}
                             {(update.status === "available" ||
@@ -2560,8 +2424,20 @@ export function SettingsDialog() {
                 )}
               </>
             )}
+            </ContentSwap>
           </div>
         </div>
+
+        <ProviderConnectDialog
+          provider={providerModal}
+          onClose={() => setProviderModal(null)}
+          onConnected={() => {
+            void (async () => {
+              setProviders(await api.listProviders());
+              await refreshStatus();
+            })();
+          }}
+        />
 
         <footer className="set-foot">
           <button
@@ -2570,7 +2446,8 @@ export function SettingsDialog() {
             disabled={
               loading ||
               tab === "MCP" ||
-              tab === "About"
+              tab === "About" ||
+              tab === "Evaluation"
             }
           >
             Reset {tab.toLowerCase()}
@@ -2579,11 +2456,10 @@ export function SettingsDialog() {
           <button className="btn" onClick={close}>
             Cancel
           </button>
-          <button className="btn primary" onClick={submit} disabled={loading}>
+          <button className="btn primary" onClick={() => void submit()} disabled={loading}>
             {loading ? "Saving…" : "Save & close"}
           </button>
         </footer>
-      </div>
-    </div>
+    </>
   );
 }

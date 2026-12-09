@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { Icon } from "./Icon";
+import { usePresence } from "../hooks/usePresence";
 import { useChat } from "../store/chatStore";
 
 /**
@@ -41,6 +42,7 @@ export function VerbosityPicker({ open }: { open: boolean }) {
   const arrowRef = useRef<HTMLButtonElement>(null);
   const closeTimer = useRef<number | null>(null);
   const pinned = useRef(false);
+  const presence = usePresence<HTMLDivElement>(open && panelOpen, { enterMs: 180, exitMs: 190 });
 
   const current = OPTIONS.find((item) => item.id === verbosity) ?? OPTIONS[1];
 
@@ -128,10 +130,11 @@ export function VerbosityPicker({ open }: { open: boolean }) {
         </button>
       </div>
 
-      {open &&
-        panelOpen &&
+      {presence.mounted &&
         createPortal(
           <div
+            {...presence.presenceProps}
+            ref={presence.ref}
             className="verbosity-panel"
             data-picker-keep-open=""
             style={{ top: position.top, left: position.left }}

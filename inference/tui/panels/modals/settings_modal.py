@@ -387,9 +387,9 @@ class SettingsModal(ModalScreen[bool]):
                 pane="sampling",
             ),
             FieldSpec(
-                "sampling", "max_new_tokens", "Max new tokens", "int",
-                "Per-reply cap; budgets may lower it.",
-                minimum=16, maximum=4096, pane="sampling",
+                "sampling", "max_new_tokens", "Max reply tokens", "int",
+                "0 = size it to the model; a number caps every reply.",
+                minimum=0, maximum=65536, pane="sampling",
             ),
         ]
 
@@ -452,7 +452,7 @@ class SettingsModal(ModalScreen[bool]):
             FieldSpec(
                 "api_router", "provider_limits", "Usage limit", "int",
                 "Tokens in the 12-hour usage window for this provider. "
-                "Blank uses the provider's default window.",
+                "Blank uses the window detected from the provider or its model.",
                 minimum=512, maximum=2_000_000, pane="api", group="Provider",
                 provider_scoped=True,
             ),

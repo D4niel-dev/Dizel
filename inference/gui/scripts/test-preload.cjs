@@ -13,6 +13,7 @@ const path = require("node:path");
 
 const listeners = new Map();
 const exposed = {};
+let sidecarSnapshot = null;
 
 const fakeElectron = {
   contextBridge: {
@@ -29,7 +30,8 @@ const fakeElectron = {
       const set = listeners.get(channel);
       if (set) set.delete(handler);
     },
-    invoke: async () => null,
+    invoke: async (channel) =>
+      channel === "sidecar:info" ? sidecarSnapshot : null,
     send: () => {},
   },
   webFrame: { setZoomFactor: () => {} },
@@ -63,4 +65,15 @@ test("onNewChat returns an unsubscribe that detaches its listener", () => {
   off();
   emit("app:new-chat");
   assert.equal(calls, 1, "callback must not fire after unsubscribe");
+});
+
+test("getSidecar returns the readiness/error snapshot", async () => {
+  sidecarSnapshot = {
+    info: { port: 43123, token: "test-token" },
+    error: "",
+  };
+  assert.deepEqual(await exposed.dizel.getSidecar(), sidecarSnapshot);
+
+  sidecarSnapshot = { info: null, error: "Python probe failed" };
+  assert.deepEqual(await exposed.dizel.getSidecar(), sidecarSnapshot);
 });

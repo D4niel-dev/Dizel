@@ -101,10 +101,10 @@ def test_home_keeps_real_evidence():
         "454.78M",
         "435.3M",
         "293.7M",
-        "1.1236",
-        "3.3158",
-        "16,500",
-        "36.0%",
+        "1.0624",
+        "3.2601",
+        "20,500",
+        "44.8%",
         "Not published",
     ):
         assert value in text, value
@@ -114,7 +114,7 @@ def test_model_card_has_no_invented_benchmark_table():
     text = read("model.html")
     assert "Downstream benchmarks" in text
     assert "Not published" in text
-    assert "1.1236" in text and "3.3158" in text
+    assert "1.0624" in text and "3.2601" in text
 
 
 def test_model_card_install_link_opens_the_install_guide():

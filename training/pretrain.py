@@ -94,6 +94,7 @@ def evaluate(
     eval_iters: int,
     device: torch.device,
     amp_ctx,
+    chunked_loss: int = 0,
 ) -> float:
     model.eval()
     total_loss = 0.0
@@ -103,7 +104,7 @@ def evaluate(
             break
         x, y = x.to(device), y.to(device)
         with amp_ctx:
-            _, loss = model(x, y)
+            _, loss = model(x, y, chunked_loss=chunked_loss)
         total_loss += loss.item()
         count += 1
     model.train()

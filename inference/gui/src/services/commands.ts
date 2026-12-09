@@ -109,6 +109,8 @@ export const DEBUG_COMMANDS: CommandEntry[] = [
   debug("markdown", "Append every markdown style", ["md"]),
   debug("thought", "Append a Thought fixture", ["think"]),
   debug("tooltest", "Append inspectable tool results and an approval card"),
+  debug("previewtest", "Start a real page or app preview; stop to check the ended card"),
+  debug("sub", "Sub-agent cards; demo | live | running | waiting | done | failed | clear"),
   debug("plantest", "Append a synthetic plan approval"),
   debug("filler", "Append n words of filler"),
   debug("error", "Raise the error banner"),

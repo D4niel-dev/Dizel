@@ -48,10 +48,9 @@ from scripts.score_dpo_pairs_v16 import (
     percentile,
     prepare_pairs,
     score_pairs,
-    split_indices,
     summarize,
 )
-from training.posttrain_common_v16 import split_records
+from training.posttrain_common_v16 import split_indices, split_records
 
 TOKENIZER_PATH = os.path.join(ROOT, "tokenizer", "qwen2.5")
 

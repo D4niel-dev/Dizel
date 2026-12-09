@@ -3,6 +3,65 @@
 All notable changes to the Dizel app are recorded here. Release tags use the
 app version from `dizel_core/version.py`.
 
+## [2.0.5] - 2026-12-09
+
+### Added
+
+- An Agent surface beside Chat. A goal plus a folder becomes a persisted task
+  with a task rail, a live plan, tool activity, deliverables, approvals, stop,
+  and follow-up. Tasks survive restarts; their transcripts stay in normal chat
+  history.
+- A Work-style launch pad on the empty Agent surface. It reuses the composer and
+  attaches a tray for choosing the project, attaching files, and opening
+  plugins. Approval is chosen per task: ask first, or auto-approve writes.
+- Agent auto-approve is scoped to the task's chat session. Deletes still ask.
+- Four more Agent tools: `make_dir`, `move_file`, `copy_file` and `append_file`.
+  They go through the same reviewed diff sheet as `write_file`, and every tool
+  in the catalog now has a live test — a guard fails the suite when a tool is
+  added without one.
+- Sub-agents verify their own report. A child that says it created or updated a
+  file without ever calling a tool is marked failed, instead of passing its
+  prose to the parent as a success.
+- Mode scorecards. The evaluation tab can score Fast, Turbo, Ultrafast, Coding,
+  Planning and Deep thinking on their own case sets, alongside the core suite.
+  Case counts and the mode list are read from the benchmark files, so the model
+  switcher and the Evaluation tab stay in step as cases are added.
+- Checkpoint names can show training details. A Settings → Model switch adds
+  the training phase and checkpoint marker to Dizel names
+  (`Dizel 1.6 Preview (SFT · M1 · Best)`); other families keep their upstream
+  names.
+
+### Changed
+
+- The Chat / Agent switch moved out of the title bar to a compact control above
+  the status line, beside the model it acts on.
+- The primary sidebar remains available on Agent. New chat, recent chats, and
+  workspace buttons return to Chat; the secondary transcript rail stays out of
+  the task stage.
+- The scorecard chip in the model switcher draws its pass rate as a fill and
+  dims cards measured with an older suite, so an old 16/65 no longer reads as
+  comparable to 88/161.
+- The suite picker in the model switcher is an app-styled menu instead of a
+  native dropdown, and it opens above the row without being clipped.
+- A mode scorecard sends that mode's instructions, sampling and reply budget,
+  and stores exactly what it sent with the card.
+
+### Fixed
+
+- Mode scorecards recorded the mode but sent the neutral evaluation prompt, so
+  every local mode measured the same thing and only the case set differed.
+- Choosing a local checkpoint left the API provider answering. Loading weights
+  now switches the router to local first, so the model chip and the loaded file
+  agree.
+- `write_file` failed on a multi-line body written with real newlines inside the
+  JSON string, and a reply cut off mid-call was dropped in silence. Both now
+  parse, or report why they could not.
+- `run_command` spent the full 30-second timeout on a server command and left
+  the port held; it refuses up front and points at `preview` instead. Preview
+  failures now carry the command's own output rather than a bare exit code.
+- The Evaluation tab's Compare and refresh icons sat off-centre, and Re-run had
+  no icon at all.
+
 ## [2.0.4] - 2026-11-22
 
 ### Added

@@ -54,9 +54,30 @@ def test_phase_a_family_targets_fit_caps():
         assert abs(alloc[key] / target - share) < 1e-9, (key, alloc)
 
 
+def test_12b_source_reallocation():
+    # When gsm8k (1.36M) and openr1-math (36.35M) exhaust on a 12B run, their
+    # surviving family siblings absorb the full 10% math / 5% reasoning targets.
+    math_alloc = water_fill(
+        {"finemath-4plus": 0.75, "numina-math-cot": 0.20, "gsm8k": 0.05},
+        {"finemath-4plus": 6_000_000_000, "numina-math-cot": 350_000_000, "gsm8k": 1_359_421},
+        1_200_000_000,
+    )
+    assert abs(sum(math_alloc.values()) - 1_200_000_000) < 1.0, math_alloc
+    assert abs(math_alloc["gsm8k"] - 1_359_421) < 1.0
+
+    reas_alloc = water_fill(
+        {"openr1-math": 0.30, "openmath-reasoning": 0.70},
+        {"openr1-math": 36_352_301, "openmath-reasoning": 10_000_000_000},
+        600_000_000,
+    )
+    assert abs(sum(reas_alloc.values()) - 600_000_000) < 1.0, reas_alloc
+    assert abs(reas_alloc["openr1-math"] - 36_352_301) < 1.0
+
+
 if __name__ == "__main__":
     test_no_caps_keeps_weights()
     test_capped_allocation_is_redistributed()
     test_target_above_total_capacity_is_fully_capped()
     test_phase_a_family_targets_fit_caps()
+    test_12b_source_reallocation()
     print("water_fill tests passed")

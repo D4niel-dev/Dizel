@@ -4,9 +4,13 @@ import type {
   Attachment,
   AttachedSkill,
   ChatStatus,
+  CommandApproval,
+  FeedbackRating,
   Fork,
   Message,
+  MessageFeedback,
   ModelEntry,
+  ThoughtSegment,
   PlanApproval,
   Prefs,
   ProfileDetails,
@@ -15,11 +19,14 @@ import type {
   SavedPrompt,
   SessionSummary,
   SkillInfo,
+  StartupPhase,
+  SubagentRun,
   StreamEvent,
   ToolApproval,
   ToolCall,
   Verbosity,
   WorkspaceView,
+  Surface,
 } from "../types";
 import {
   applyVariants,
@@ -27,14 +34,22 @@ import {
   loadVariants,
   saveVariants,
 } from "../lib/variants";
-import type { RecentChat, DictationState, ContextUsage, TrustState } from "../services/api";
+import type {
+  RecentChat,
+  DictationState,
+  ContextUsage,
+  TrustState,
+  PreviewData,
+} from "../services/api";
 import { resetSidecar } from "../services/sidecar";
 import * as api from "../services/api";
 import { resetApi } from "../services/api";
 import { startRecording } from "../services/audio";
 import { modelName } from "../services/model";
+import { getFeedback, persistFeedback } from "../lib/feedback";
 import type { Recorder } from "../services/audio";
 import { CATEGORY_ORDER, DEBUG_COMMAND_NAMES } from "../services/commands";
+import { requestPreview } from "../services/previewBus";
 import {
   normalizeEffort,
   normalizeSpeed,
@@ -42,9 +57,46 @@ import {
   type ThinkingEffort,
 } from "../services/modes";
 import { LATEST_VERSION } from "../services/releaseNotes";
+import { restoreTranscript } from "../lib/history";
 
 export type ThemeName = "dark" | "light" | "dark-blue" | "system";
 export type MicState = "idle" | "recording" | "transcribing";
+
+export interface CompareDialogState {
+  messageId: string;
+  versions: Message[];
+  currentIndex: number;
+}
+
+/** A one-off answer from another provider/model, kept out of the transcript. */
+export interface ComparisonState {
+  status: "running" | "done" | "error";
+  provider: string;
+  model: string;
+  text: string;
+  elapsedMs: number;
+  error: string | null;
+}
+
+export interface FeedbackDialogState {
+  sessionId: string;
+  messageId: string;
+  turn: number;
+  content: string;
+  prompt: string;
+  model: string;
+  provider: string;
+  rating: FeedbackRating;
+  reasons: string[];
+  note: string;
+  hasFeedback: boolean;
+  createdAt: number;
+}
+
+export interface ToastState {
+  id: number;
+  message: string;
+}
 
 const THEME_KEY = "dizel.theme";
 const PROMPTS_KEY = "dizel.prompts";
@@ -121,10 +173,68 @@ function initialTheme(): ThemeName {
   return stored && THEMES.includes(stored) ? stored : "dark";
 }
 
+/** System is a preference, not a CSS theme — resolve it before touching the DOM. */
+export function resolveTheme(theme: ThemeName): "dark" | "light" | "dark-blue" {
+  if (theme !== "system") return theme;
+  if (typeof window === "undefined" || !window.matchMedia) return "dark";
+  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
+export function applyTheme(theme: ThemeName): void {
+  document.documentElement.dataset.theme = resolveTheme(theme);
+}
+
 const uid = () =>
   typeof crypto !== "undefined" && "randomUUID" in crypto
     ? crypto.randomUUID()
     : `m_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+/** Wait for the debug preview to finish booting so its card has a real URL. */
+async function settlePreview(workspace: string, timeoutMs: number): Promise<PreviewData | null> {
+  const deadline = Date.now() + timeoutMs;
+  let last: PreviewData | null = null;
+  while (Date.now() < deadline) {
+    try {
+      const result = await api.getPreview(workspace);
+      last = result.preview;
+      if (
+        !last ||
+        last.status === "ready" ||
+        last.status === "failed" ||
+        last.status === "stopped"
+      ) {
+        return last;
+      }
+    } catch {
+      // The sidecar may still be bringing the route up; keep the deadline.
+    }
+    await new Promise((resolve) => window.setTimeout(resolve, 600));
+  }
+  return last;
+}
+
+/** The same tool payload a model call would produce, for the debug command. */
+function previewFixture(preview: PreviewData): ToolCall {
+  const target = preview.target.trim();
+  const detail =
+    preview.command.trim() ||
+    preview.entry.trim() ||
+    (target && target !== "." ? target : "") ||
+    (preview.mode === "command" ? "Command preview" : "Live page");
+  return {
+    id: `debug-preview-${uid()}`,
+    synthetic: true,
+    name: "preview",
+    detail,
+    status: "done",
+    result: `[preview] Live at ${preview.url} — ${detail}.`,
+    preview_url: preview.url,
+    preview_kind: preview.mode === "command" ? "command" : "static",
+    preview_workspace: preview.root,
+    preview_target: preview.target,
+    preview_id: preview.id,
+  };
+}
 
 /** Every markdown block and inline style the transcript can render. */
 const DEBUG_MARKDOWN_SAMPLE = [
@@ -196,6 +306,7 @@ const DEFAULT_PREFS: Prefs = {
   reduceTransparency: false,
   messageCorners: "rounded",
   showModelTag: false,
+  modelPillCollapse: false,
   typingAnimation: "smooth",
   autoFocusComposer: true,
   escapeClearsDraft: false,
@@ -257,6 +368,7 @@ export function prefsFromConfig(appearance: Record<string, unknown> | undefined)
         ? a.message_corners
         : "rounded",
     showModelTag: a.show_model_tag === true,
+    modelPillCollapse: a.model_pill_collapse === true,
     typingAnimation:
       a.typing_animation === "off" ||
       a.typing_animation === "fast" ||
@@ -317,6 +429,28 @@ async function prepareImageDataUrl(source: string): Promise<string> {
     image.onerror = () => resolve(source);
     image.src = source;
   });
+}
+
+function readImageFile(file: File): Promise<string | null> {
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () =>
+      resolve(typeof reader.result === "string" ? reader.result : null);
+    reader.onerror = () => resolve(null);
+    reader.readAsDataURL(file);
+  });
+}
+
+/** One sentence that names the model and the way out of the dead end. */
+export function visionUnavailableMessage(status: ChatStatus | null): string {
+  if (!status?.is_ready) {
+    return "Load a vision-capable model to paste or attach images.";
+  }
+  const name = modelName(status);
+  if (status.model_info?.vision_state === "probing") {
+    return `Checking whether ${name} can see images. Try again in a moment.`;
+  }
+  return `${name} can't see images. Switch to a vision-capable model to paste or attach images.`;
 }
 
 /** Shared by "attach files" and "attach folder". */
@@ -399,7 +533,10 @@ async function ingestPaths(
 function applyPrefs(prefs: Prefs): void {
   const zoom = prefs.fontScale === "Small" ? 0.94 : prefs.fontScale === "Large" ? 1.08 : 1;
   window.dizel?.setZoom(zoom);
-  document.documentElement.dataset.motion = prefs.animations ? "on" : "off";
+  const motion = prefs.animations ? "on" : "off";
+  document.documentElement.dataset.motion = motion;
+  const root = document.getElementById("root");
+  if (root) root.dataset.motion = motion;
   document.documentElement.dataset.accent = prefs.accent;
   document.documentElement.dataset.density = prefs.density;
   document.documentElement.dataset.font = prefs.fontFamily;
@@ -411,6 +548,47 @@ function applyPrefs(prefs: Prefs): void {
   document.documentElement.dataset.linkstyle = prefs.underlineLinks ? "underline" : "plain";
   document.documentElement.dataset.transparency = prefs.reduceTransparency ? "reduced" : "full";
   document.documentElement.dataset.corners = prefs.messageCorners;
+}
+
+/** Stamp the open reasoning phase with its duration. */
+/** The vision probe answers asynchronously (one /api/show round trip). Without
+ *  this, the composer kept saying "Checking whether … can see images" until the
+ *  next unrelated refresh, and attaching an image stayed disabled. */
+let visionWatch: number | null = null;
+
+function watchVisionProbe(
+  set: (partial: Partial<ChatState>) => void,
+  status: ChatStatus | null,
+) {
+  if (visionWatch !== null) {
+    window.clearTimeout(visionWatch);
+    visionWatch = null;
+  }
+  if (!status || status.model_info?.vision_state !== "probing") return;
+  let tries = 0;
+  const tick = async () => {
+    visionWatch = null;
+    tries += 1;
+    try {
+      const fresh = await api.getStatus();
+      set({ status: fresh });
+      if (fresh.model_info?.vision_state === "probing" && tries < 8) {
+        visionWatch = window.setTimeout(tick, 700);
+      }
+    } catch {
+      /* keep the name heuristic; the next refresh will try again */
+    }
+  };
+  visionWatch = window.setTimeout(tick, 700);
+}
+
+function closeThoughts(thoughts?: ThoughtSegment[]): ThoughtSegment[] | undefined {
+  if (!thoughts || thoughts.length === 0) return thoughts;
+  const last = thoughts[thoughts.length - 1];
+  if (last.ms !== undefined) return thoughts;
+  const next = thoughts.slice();
+  next[next.length - 1] = { ...last, ms: Math.max(0, Date.now() - last.startedAt) };
+  return next;
 }
 
 function patchLast(messages: Message[], patch: (m: Message) => Message): Message[] {
@@ -461,7 +639,23 @@ function composePrompt(text: string, attachments: Attachment[], vision: boolean)
   return `${blocks.join("\n\n")}\n\n${text}`;
 }
 
+export function recentFromSessions(
+  sessions: SessionSummary[],
+  limit = 3,
+): RecentChat[] {
+  return sessions
+    .filter((session) => !session.archived && session.recent_summary.trim())
+    .slice(0, limit)
+    .map((session) => ({
+      id: session.id,
+      title: session.title,
+      summary: session.recent_summary,
+      created: session.created,
+    }));
+}
+
 interface ChatState {
+  phase: StartupPhase;
   booted: boolean;
   bootError: string | null;
   status: ChatStatus | null;
@@ -512,17 +706,32 @@ interface ChatState {
   micState: MicState;
   micError: string | null;
   workspaceView: WorkspaceView | null;
+  /** Chat and Agent are peers; workspaces remain inside Chat. */
+  surface: Surface;
+  /** Bumped on every surface switch; composers remount and use it to skip
+   *  grabbing focus (and playing the focus lighting) during the transition. */
+  surfaceEpoch: number;
+  setSurface: (surface: Surface) => void;
   prompts: SavedPrompt[];
   avatarUrl: string | null;
   /** Identity details shown in the profile modal and around the app. */
   profile: ProfileDetails;
   profileOpen: boolean;
   statusBarOpen: boolean;
+  /** Remembered per surface: hiding the bar in Chat must not hide the Agent's,
+   *  where the run state and the context rail matter most. */
+  statusBarBySurface: Record<Surface, boolean>;
   prefs: Prefs;
   setPrefs: (patch: Partial<Prefs>) => void;
   modelVersion: string;
   providers: ProviderInfo[];
-  providerModels: { id: string; name: string }[];
+  providerModels: { id: string; name: string; context_length?: number; detected?: boolean }[];
+  /** Model lists for providers that are connected but not answering. */
+  connectedModels: Record<
+    string,
+    { id: string; name: string; context_length?: number }[]
+  >;
+  loadConnectedModels: (slugs: string[]) => Promise<void>;
   providerModelsFor: string;
   providerModelsError: string | null;
   loadProviderModels: () => Promise<void>;
@@ -541,7 +750,6 @@ interface ChatState {
   togglePin: (id: string) => Promise<void>;
   archiveSession: (id: string) => Promise<void>;
   recent: RecentChat[];
-  loadRecent: () => Promise<void>;
   handoff: () => Promise<void>;
   editingId: string | null;
   beginEdit: (id: string) => void;
@@ -554,9 +762,27 @@ interface ChatState {
 
   debug: boolean;
   debugPanel: { title: string; body: string } | null;
-  toast: string | null;
+  toast: ToastState | null;
+  compare: CompareDialogState | null;
+  compareOpen: boolean;
+  openCompare: (messageId: string) => void;
+  closeCompare: () => void;
+  comparison: ComparisonState | null;
+  runComparison: (slug: string, model: string) => Promise<void>;
+  clearComparison: () => void;
+  adoptComparison: () => void;
+  feedback: FeedbackDialogState | null;
+  feedbackOpen: boolean;
+  feedbackRevision: number;
+  openFeedback: (messageId: string, rating: FeedbackRating) => void;
+  closeFeedback: () => void;
+  setFeedbackDraft: (reasons: string[], note: string) => void;
+  saveFeedback: () => void;
+  removeFeedback: () => void;
   approval: ToolApproval | null;
   resolveApproval: (decision: string) => Promise<void>;
+  commandApproval: CommandApproval | null;
+  resolveCommand: (decision: string) => Promise<void>;
   planApproval: PlanApproval | null;
   /** The active mode's clause, shown beneath the base prompt in Settings. */
   modePrompt: string;
@@ -580,6 +806,13 @@ interface ChatState {
   budgetOverride: number | null;
   /** Usage as the server counts it — the only number that reflects what the model sees. */
   serverUsage: ContextUsage | null;
+  /** Set while a provider is being connected: what the loader should say. */
+  connecting: { provider: string; model: string } | null;
+  setConnecting: (value: { provider: string; model: string } | null) => void;
+  /** Live context-window usage, polled in one place and shared by the status
+   *  bar and the composer's ring so they never disagree. */
+  contextUsage: ContextUsage | null;
+  refreshContext: () => Promise<void>;
   /** Set when the Python sidecar exits unexpectedly — the app is unusable until it returns. */
   sidecarDown: { code: number | null; signal: string | null } | null;
   restartSidecar: () => Promise<void>;
@@ -605,7 +838,18 @@ interface ChatState {
   removeSession: (id: string) => Promise<void>;
   send: (
     text: string,
-    options?: { content?: string; displayText?: string },
+    options?: {
+      content?: string;
+      displayText?: string;
+      fullAccess?: boolean;
+      autoApproveWrites?: boolean;
+      /** The Agent task this run belongs to; enables sub-agent task linkage. */
+      agentTaskId?: string;
+      /** The task's workspace, so child runs inherit the same root. */
+      workspace?: string;
+      /** Private context appended to the system prompt for this turn only. */
+      systemAddendum?: string;
+    },
   ) => Promise<void>;
   regenerate: () => Promise<void>;
   showSibling: (id: string, delta: number) => void;
@@ -626,6 +870,7 @@ interface ChatState {
   addFiles: () => Promise<void>;
   addFolder: () => Promise<void>;
   addImages: () => Promise<void>;
+  addImageFiles: (files: File[]) => Promise<void>;
   attachPaths: (paths: string[]) => Promise<void>;
   removeAttachment: (id: string) => void;
   setPreview: (attachment: Attachment | null) => void;
@@ -657,9 +902,12 @@ const trimmedNoted = new Map<string, number>();
 let pollTimer: number | null = null;
 let recorder: Recorder | null = null;
 let dictationTimer: number | null = null;
+let toastSequence = 0;
+let toastTimer: number | null = null;
 const DEBUG_KEY = "dizel.debug";
 
 export const useChat = create<ChatState>((set, get) => ({
+  phase: "shell",
   booted: false,
   bootError: null,
   status: null,
@@ -695,11 +943,16 @@ export const useChat = create<ChatState>((set, get) => ({
   micState: "idle",
   micError: null,
   workspaceView: null,
+  surface: "chat",
+  surfaceEpoch: 0,
   prompts: loadPrompts(),
   avatarUrl: null,
   profile: { bio: "", pronouns: "", accent: "blue", greetingStyle: "warm", createdAt: "" },
   profileOpen: false,
   statusBarOpen: true,
+  // Chat starts with the rail; the Agent stage starts without it and the
+  // reader opens it from the pill when the run details are wanted.
+  statusBarBySurface: { chat: true, agent: false },
   prefs: DEFAULT_PREFS,
   modelVersion: "",
   recent: [],
@@ -709,7 +962,14 @@ export const useChat = create<ChatState>((set, get) => ({
   debug: false,
   debugPanel: null,
   toast: null,
+  compare: null,
+  compareOpen: false,
+  comparison: null,
+  feedback: null,
+  feedbackOpen: false,
+  feedbackRevision: 0,
   approval: null,
+  commandApproval: null,
   planApproval: null,
   modePrompt: "",
   trust: null,
@@ -718,6 +978,8 @@ export const useChat = create<ChatState>((set, get) => ({
   skillsProjectDir: "",
   budgetOverride: null,
   serverUsage: null,
+  contextUsage: null,
+  connecting: null,
   sidecarDown: null,
   toolsOpen: false,
   paletteOpen: false,
@@ -726,6 +988,7 @@ export const useChat = create<ChatState>((set, get) => ({
   pluginsOpen: false,
   providers: [],
   providerModels: [],
+  connectedModels: {},
   providerModelsFor: "",
   providerModelsError: null,
 
@@ -758,14 +1021,14 @@ export const useChat = create<ChatState>((set, get) => ({
   boot: async () => {
     try {
       await api.initApi();
-      // Status and config are independent once the sidecar is reachable — two
-      // sequential round trips here were half the pre-boot flash.
       const [status, config] = await Promise.all([api.getStatus(), api.getConfig()]);
       const profileRaw = (config.user_profile ?? {}) as Record<string, unknown>;
       const prefs = prefsFromConfig(config.appearance as Record<string, unknown> | undefined);
       applyPrefs(prefs);
 
+      watchVisionProbe(set, status);
       set({
+        phase: "connected",
         booted: true,
         status,
         bootError: null,
@@ -777,24 +1040,38 @@ export const useChat = create<ChatState>((set, get) => ({
         prefs,
       });
 
-      void get().loadSessions();
-      void get().loadModels();
-      void get().loadRecentModels();
-      void get().loadProviderModels();
-      void get().loadRecent();
-      void get().loadSkills();
+      const checkpoint =
+        typeof config.checkpoint === "string" ? config.checkpoint : "";
+      const device =
+        typeof config.device === "string" ? config.device : undefined;
+      const shouldLoadCheckpoint = !status.is_ready && Boolean(checkpoint);
+      const checkpointKickoff = shouldLoadCheckpoint
+        ? api.loadModel(checkpoint, device)
+        : Promise.resolve();
+      if (shouldLoadCheckpoint) startPolling(set);
 
-      // A chat handed over from the terminal (`--session=` or dizel://…): open
-      // it once the store has boots and sessions are readable.
-      void window.dizel
+      const pendingSession = window.dizel
         ?.pendingSession?.()
         .then((sessionId) => {
           if (sessionId) void get().openSession(sessionId);
         })
         .catch(() => undefined);
 
-      // Reply length is a config value, not a client preference: the terminal
-      // writes the same key, so opening the window must not ignore it.
+      const firstHydration = Promise.all([
+        get().loadSessions(),
+        get().loadSkills(),
+        get().loadProviderModels(),
+        api.listProviders()
+          .then((providers) => set({ providers }))
+          .catch(() => undefined),
+      ]).then(() => set({ phase: "hydrated" }));
+
+      void checkpointKickoff.catch((error: unknown) => {
+        set({ error: (error as Error).message });
+      });
+      void pendingSession;
+      void firstHydration.catch(() => undefined);
+
       const budget = (config.token_budget ?? {}) as Record<string, unknown>;
       const savedVerbosity = budget.verbosity;
       if (
@@ -805,52 +1082,58 @@ export const useChat = create<ChatState>((set, get) => ({
         set({ verbosity: savedVerbosity });
       }
 
-      // Debug mode survives restarts; it's a client preference, not config.
       try {
         if (localStorage.getItem(DEBUG_KEY) === "1") set({ debug: true });
       } catch {
         /* storage unavailable */
       }
 
-      // Dictation's checkpoint is ~140 MB, so we only ask whether it's there.
-      void api
-        .dictationStatus()
-        .then((info) => set({ dictationReady: info.downloaded }))
-        .catch(() => undefined);
-      void api
-        .listProviders()
-        .then((providers) => set({ providers }))
-        .catch(() => undefined);
-      void api
-        .getModelFacts()
-        .then((facts) => {
-          if (facts.version) set({ modelVersion: facts.version });
-        })
-        .catch(() => undefined);
-      void api
-        .getAvatarUrl()
-        .then((url) => {
-          if (url) set({ avatarUrl: url });
-        })
-        .catch(() => undefined);
-      void api
-        .listProfiles()
-        .then((profiles) => set({ profiles }))
-        .catch(() => undefined);
+      const idle = () => {
+        void get().loadModels();
+        void get().loadRecentModels();
+        void api.dictationStatus()
+          .then((info) => set({ dictationReady: info.downloaded }))
+          .catch(() => undefined);
+        void api.getModelFacts()
+          .then((facts) => {
+            if (facts.version) set({ modelVersion: facts.version });
+          })
+          .catch(() => undefined);
+        void api.getAvatarUrl()
+          .then((url) => {
+            if (url) set({ avatarUrl: url });
+          })
+          .catch(() => undefined);
+        void api.listProfiles()
+          .then((profiles) => set({ profiles }))
+          .catch(() => undefined);
+      };
 
-      // If a checkpoint is configured but nothing is loaded, load it — the app
-      // should be usable on launch, not require a trip to Settings.
-      if (!status.is_ready) {
-        const checkpoint = typeof config.checkpoint === "string" ? config.checkpoint : "";
-        const device = typeof config.device === "string" ? config.device : undefined;
-        if (checkpoint) {
-          await api.loadModel(checkpoint, device);
-          set({ status: await api.getStatus() });
-          startPolling(set);
+      const requestIdle = (
+        window as Window & {
+          requestIdleCallback?: (
+            callback: () => void,
+            options?: { timeout: number },
+          ) => number;
         }
+      ).requestIdleCallback;
+      if (requestIdle) {
+        requestIdle(idle, { timeout: 1200 });
+      } else {
+        window.setTimeout(idle, 0);
       }
     } catch (error) {
-      set({ booted: false, bootError: (error as Error).message });
+      set({ phase: "shell", booted: false, bootError: (error as Error).message });
+    }
+  },
+
+  setConnecting: (value) => set({ connecting: value }),
+
+  refreshContext: async () => {
+    try {
+      set({ contextUsage: await api.contextUsage(get().sessionId) });
+    } catch {
+      /* the meter keeps its last value rather than dropping to zero */
     }
   },
 
@@ -859,11 +1142,32 @@ export const useChat = create<ChatState>((set, get) => ({
       const status = await api.getStatus();
       const changedProvider = status.provider !== get().status?.provider;
       set({ status });
+      watchVisionProbe(set, status);
       // A provider switch invalidates the model list in the composer.
       if (changedProvider) void get().loadProviderModels();
     } catch {
       /* status is cosmetic; never break the UI over it */
     }
+  },
+
+  loadConnectedModels: async (slugs) => {
+    const wanted = slugs.filter((slug) => slug && slug !== "local");
+    if (wanted.length === 0) return;
+    const results = await Promise.all(
+      wanted.map(async (slug) => {
+        try {
+          const { models } = await api.listProviderModels(slug);
+          return [slug, models] as const;
+        } catch {
+          // A provider that will not answer still gets an entry, so the menu
+          // does not retry it on every open.
+          return [slug, []] as const;
+        }
+      }),
+    );
+    set((state) => ({
+      connectedModels: { ...state.connectedModels, ...Object.fromEntries(results) },
+    }));
   },
 
   loadProviderModels: async () => {
@@ -885,18 +1189,35 @@ export const useChat = create<ChatState>((set, get) => ({
   },
 
   selectModel: async (slug: string, modelId: string) => {
+    const previous = get().status?.provider ?? "local";
+    const switching = slug !== previous;
+    const label =
+      get().providers.find((provider) => provider.slug === slug)?.name ?? slug;
+    // Same loader as the connect dialog: a provider switch is not a model
+    // build. Picking another model from the *same* provider is instant, so it
+    // gets no loader — there is nothing to connect.
+    if (switching) set({ connecting: { provider: label, model: modelId } });
     try {
       // An empty key keeps the stored one; only the model id changes.
       await api.setProviderKey(slug, "", modelId);
+      // The provider list carries which provider is active and the model each
+      // one last ran — the switcher's "Recently connected" reads both.
+      set({ providers: await api.listProviders() });
       await get().refreshStatus();
     } catch (error) {
       set({ error: (error as Error).message });
+    } finally {
+      // Held past the refresh so the strip is actually painted: the renderer
+      // can stall for a second on a provider switch, and a 300ms flag vanished
+      // before it was ever drawn.
+      if (switching) window.setTimeout(() => set({ connecting: null }), 900);
     }
   },
 
   loadSessions: async () => {
     try {
-      set({ sessions: await api.listSessions() });
+      const sessions = await api.listSessions();
+      set({ sessions, recent: recentFromSessions(sessions) });
     } catch {
       /* history is optional */
     }
@@ -927,26 +1248,9 @@ export const useChat = create<ChatState>((set, get) => ({
         error: null,
         editingId: null,
         messages: applyVariants(
-          (session.messages ?? []).map((m, index) => ({
-            id: `${session.id}_${index}`,
-            role:
-              m.role === "assistant" ? "assistant" : m.role === "system" ? "system" : "user",
-            content: m.content,
-            createdAt: Date.now(),
-            display:
-              m.display && typeof m.display.text === "string" && Array.isArray(m.display.skills)
-                ? {
-                    text: m.display.text,
-                    skills: m.display.skills
-                      .filter((skill) => skill && typeof skill.name === "string")
-                      .map((skill) => ({
-                        name: skill.name,
-                        title: String(skill.title ?? skill.name),
-                        ...(skill.args ? { args: skill.args } : {}),
-                      })),
-                  }
-                : undefined,
-          })),
+          // Saved history keeps the tool protocol verbatim; rebuild it into
+          // turns with real tool rows instead of printing the tags.
+          restoreTranscript(session.id, session.messages ?? []),
           loadVariants(session.id),
         ),
       });
@@ -983,6 +1287,17 @@ export const useChat = create<ChatState>((set, get) => ({
       attachedSkills: [],
     });
     if (display?.skills?.length) {
+      // Put the chips back at once. The expansion below is a round trip, and
+      // waiting for it left the composer looking like the edit had dropped
+      // them. The prompt text is filled in when it arrives.
+      set({
+        attachedSkills: display.skills.map((skill) => ({
+          name: skill.name,
+          title: skill.title,
+          args: skill.args ?? "",
+          prompt: "",
+        })),
+      });
       const restored: AttachedSkill[] = [];
       for (const skill of display.skills) {
         try {
@@ -1067,23 +1382,198 @@ export const useChat = create<ChatState>((set, get) => ({
     } catch {
       /* storage unavailable */
     }
-    set({
-      debug: next,
-      debugPanel: null,
-      toast: next
-        ? "Debug mode on — type /help in the composer"
-        : "Debug mode off",
-    });
-    window.setTimeout(() => {
-      if (get().toast) set({ toast: null });
-    }, 3600);
+    set({ debug: next, debugPanel: null });
+    get().notify(next ? "Debug mode on — type /help in the composer" : "Debug mode off");
   },
 
   notify: (message) => {
-    set({ toast: message });
-    window.setTimeout(() => {
-      if (get().toast === message) set({ toast: null });
+    if (toastTimer !== null) window.clearTimeout(toastTimer);
+    const current = get().toast;
+    const id = current?.message === message ? current.id : ++toastSequence;
+    set({ toast: { id, message } });
+    toastTimer = window.setTimeout(() => {
+      toastTimer = null;
+      if (get().toast?.id === id) set({ toast: null });
     }, 3600);
+  },
+
+  openCompare: (messageId) => {
+    const message = get().messages.find((entry) => entry.id === messageId);
+    if (!message?.siblings?.length) return;
+    set({
+      compare: {
+        messageId,
+        versions: [...message.siblings],
+        currentIndex: message.siblingIndex ?? 0,
+      },
+      compareOpen: true,
+    });
+  },
+
+  closeCompare: () => set({ compareOpen: false, comparison: null }),
+
+  runComparison: async (slug, model) => {
+    const { compare, messages } = get();
+    if (!compare) return;
+    const index = messages.findIndex((message) => message.id === compare.messageId);
+    const prompt =
+      index > 0
+        ? [...messages.slice(0, index)].reverse().find((m) => m.role === "user")?.content ?? ""
+        : "";
+    if (!prompt.trim()) {
+      set({
+        comparison: {
+          status: "error",
+          provider: slug,
+          model,
+          text: "",
+          elapsedMs: 0,
+          error: "This reply has no prompt to send.",
+        },
+      });
+      return;
+    }
+    set({
+      comparison: { status: "running", provider: slug, model, text: "", elapsedMs: 0, error: null },
+    });
+    try {
+      const result = await api.compareWithModel({ user_text: prompt, slug, model });
+      set({
+        comparison: {
+          status: "done",
+          provider: slug,
+          model: result.model,
+          text: result.text,
+          elapsedMs: result.elapsed_ms,
+          error: null,
+        },
+      });
+    } catch (error) {
+      set({
+        comparison: {
+          status: "error",
+          provider: slug,
+          model,
+          text: "",
+          elapsedMs: 0,
+          error: (error as Error).message,
+        },
+      });
+    }
+  },
+
+  clearComparison: () => set({ comparison: null }),
+
+  adoptComparison: () => {
+    const { compare, comparison, messages } = get();
+    if (!compare || !comparison || comparison.status !== "done") return;
+    const index = messages.findIndex((message) => message.id === compare.messageId);
+    if (index < 0) return;
+    const message = messages[index];
+    const adopted: Message = {
+      id: `cmp-${Date.now().toString(36)}`,
+      role: "assistant",
+      content: comparison.text,
+      createdAt: Date.now(),
+    };
+    const siblings = [...(message.siblings ?? [message]), adopted];
+    const next = messages.slice();
+    next[index] = { ...message, siblings, siblingIndex: siblings.length - 1 };
+    set({
+      messages: next,
+      comparison: null,
+      compare: { ...compare, versions: siblings, currentIndex: siblings.length - 1 },
+    });
+  },
+
+  openFeedback: (messageId, rating) => {
+    const current = get();
+    const index = current.messages.findIndex((message) => message.id === messageId);
+    if (!current.sessionId || index < 0) return;
+    const message = current.messages[index];
+    const view = message.siblings?.[message.siblingIndex ?? 0] ?? message;
+    const turn = assistantTurnIndex(current.messages, messageId);
+    if (turn < 0) return;
+    const prompt =
+      [...current.messages.slice(0, index)]
+        .reverse()
+        .find((entry) => entry.role === "user")?.content ?? "";
+    const stored = getFeedback(current.sessionId, turn, view.content);
+    const previous = current.feedback;
+    const reusable =
+      previous?.messageId === messageId && previous.rating === rating ? previous : null;
+    const status = current.status;
+    set({
+      feedback: {
+        sessionId: current.sessionId,
+        messageId,
+        turn,
+        content: view.content,
+        prompt,
+        model: status?.api_model || modelName(status),
+        provider: status?.provider || "local",
+        rating,
+        reasons: reusable?.reasons ?? stored?.reasons ?? [],
+        note: reusable?.note ?? stored?.note ?? "",
+        hasFeedback: reusable?.hasFeedback ?? Boolean(stored),
+        createdAt: reusable?.createdAt ?? stored?.createdAt ?? Date.now(),
+      },
+      feedbackOpen: true,
+    });
+  },
+
+  closeFeedback: () => set({ feedbackOpen: false }),
+
+  setFeedbackDraft: (reasons, note) => {
+    set((state) => ({
+      feedback: state.feedback ? { ...state.feedback, reasons, note } : state.feedback,
+    }));
+  },
+
+  saveFeedback: () => {
+    const current = get().feedback;
+    if (!current) return;
+    const entry: MessageFeedback = {
+      rating: current.rating,
+      reasons: current.reasons,
+      note: current.note,
+      createdAt: Date.now(),
+    };
+    persistFeedback({
+      sessionId: current.sessionId,
+      turn: current.turn,
+      content: current.content,
+      prompt: current.prompt,
+      model: current.model,
+      provider: current.provider,
+      entry,
+    });
+    set((state) => ({
+      feedback: state.feedback
+        ? { ...state.feedback, ...entry, hasFeedback: true }
+        : state.feedback,
+      feedbackOpen: false,
+      feedbackRevision: state.feedbackRevision + 1,
+    }));
+  },
+
+  removeFeedback: () => {
+    const current = get().feedback;
+    if (!current) return;
+    persistFeedback({
+      sessionId: current.sessionId,
+      turn: current.turn,
+      content: current.content,
+      prompt: current.prompt,
+      model: current.model,
+      provider: current.provider,
+      entry: null,
+    });
+    set((state) => ({
+      feedback: state.feedback ? { ...state.feedback, hasFeedback: false } : state.feedback,
+      feedbackOpen: false,
+      feedbackRevision: state.feedbackRevision + 1,
+    }));
   },
 
   closeDebugPanel: () => set({ debugPanel: null }),
@@ -1126,6 +1616,17 @@ export const useChat = create<ChatState>((set, get) => ({
       await api.resolveToolApproval(approval.id, decision);
       set({ approval: null });
       void get().refreshTrust();
+    } catch (error) {
+      set({ error: (error as Error).message });
+    }
+  },
+
+  resolveCommand: async (decision) => {
+    const command = get().commandApproval;
+    if (!command) return;
+    try {
+      await api.resolveToolApproval(command.id, decision);
+      set({ commandApproval: null });
     } catch (error) {
       set({ error: (error as Error).message });
     }
@@ -1192,6 +1693,13 @@ export const useChat = create<ChatState>((set, get) => ({
     const arg = rest.join(" ");
     const lower = name.toLowerCase();
     const panel = (title: string, body: string) => set({ debugPanel: { title, body } });
+
+    // Debug is the switch that unlocks the rest, so it cannot itself be gated
+    // behind debug mode (or shadowed by a skill that happens to use the name).
+    if (lower === "debug") {
+      get().toggleDebug();
+      return true;
+    }
 
     // Skills and the plugin runner are always available; debug commands still
     // need debug mode.
@@ -1515,6 +2023,10 @@ export const useChat = create<ChatState>((set, get) => ({
             "/markdown         append every markdown style (render test)",
             "/thought          append a Thought panel with every markdown style",
             "/tooltest         append inspectable tool results and a synthetic write approval",
+            "/previewtest      start the first page, or pass a page path; /previewtest run <cmd> starts an app",
+            "/previewtest stop stop the real preview and check the Ended card",
+            "/sub [action]     sub-agent cards; demo | live | running | waiting | done | failed | clear",
+            "/preview [mode]   live preview; code | versions | close",
             "/plantest         append a synthetic plan approval",
             "/filler <n>       append n words of filler (scroll test)",
             "/error <text>     raise the error banner (UI test)",
@@ -1542,10 +2054,6 @@ export const useChat = create<ChatState>((set, get) => ({
             "/debug            turn debug mode off",
           ].join("\n"),
         );
-        return true;
-
-      case "debug":
-        get().toggleDebug();
         return true;
 
       case "ctx": {
@@ -1672,6 +2180,182 @@ export const useChat = create<ChatState>((set, get) => ({
         });
         return true;
 
+      case "sub": {
+        const action = arg.trim().toLowerCase() || "demo";
+        const kinds = ["running", "waiting", "done", "failed"] as const;
+        if (action === "help" || action === "?") {
+          panel(
+            "Sub-agent fixtures",
+            [
+              "Mounted cards use the same renderer as live child runs.",
+              "",
+              "/sub demo       all four states",
+              "/sub live       run through running → waiting → done",
+              "/sub running    one live card",
+              "/sub waiting    one card paused on approval",
+              "/sub done       one card with an expandable report",
+              "/sub failed     one failed card",
+              "/sub clear      remove the fixture rows",
+            ].join("\n"),
+          );
+          return true;
+        }
+        if (action === "clear") {
+          set((state) => ({
+            debugPanel: null,
+            messages: state.messages.filter(
+              (message) => !message.subagents?.some((run) => run.synthetic),
+            ),
+          }));
+          get().notify("Removed the sub-agent fixture cards.");
+          return true;
+        }
+        if (action !== "demo" && action !== "live" && !kinds.includes(action as (typeof kinds)[number])) {
+          panel(
+            "Sub-agents",
+            "Usage: /sub [demo|live|running|waiting|done|failed|clear]",
+          );
+          return true;
+        }
+
+        const make = (
+          state: (typeof kinds)[number],
+          index: number,
+        ): SubagentRun => {
+          const id = `debug-sub-${state}-${index}-${Date.now()}`;
+          if (state === "done") {
+            return {
+              id,
+              title: "Audit the tool loop",
+              goal: "Check that a finished command is not reported as a failure.",
+              status: "done",
+              toolCount: 4,
+              elapsedMs: 18_400,
+              started: Date.now() - 18_400,
+              synthetic: true,
+              result:
+                "Checked the tool outcome mapping and the parent loop.\n\n" +
+                "- A zero-exit command is classified as done.\n" +
+                "- Approval denial still reports a refusal.\n" +
+                "- No files were changed.",
+            };
+          }
+          if (state === "failed") {
+            return {
+              id,
+              title: "Find the flaky test",
+              goal: "Isolate the test that fails only in the full suite.",
+              status: "failed",
+              toolCount: 1,
+              elapsedMs: 6_200,
+              started: Date.now() - 6_200,
+              synthetic: true,
+              error: "Stopped after the fixture deliberately raised a failure.",
+            };
+          }
+          if (state === "waiting") {
+            return {
+              id,
+              title: "Draft the migration",
+              goal: "Write the additive migration and call out anything destructive.",
+              status: "waiting",
+              detail: "Waiting for command approval: npm run migrate",
+              toolCount: 1,
+              started: Date.now() - 4_000,
+              synthetic: true,
+            };
+          }
+          return {
+            id,
+            title: "Trace the redirect",
+            goal: "Follow the login redirect through the router and report the first mismatch.",
+            status: "running",
+            detail: "Reading src/router/auth.ts",
+            toolCount: 2,
+            started: Date.now() - 3_000,
+            synthetic: true,
+          };
+        };
+
+        const messageId = uid();
+        const runs =
+          action === "demo"
+            ? kinds.map((kind, index) => make(kind, index))
+            : [make(action as (typeof kinds)[number], 0)];
+        set((state) => ({
+          debugPanel: null,
+          messages: [
+            ...state.messages,
+            {
+              id: messageId,
+              role: "assistant" as const,
+              content:
+                "Synthetic sub-agent flow — each child is shown beside tool activity, with its own status and report.",
+              createdAt: Date.now(),
+              subagents: runs,
+            },
+          ],
+        }));
+
+        if (action === "live") {
+          const runId = runs[0].id;
+          const patch = (next: Partial<SubagentRun>) =>
+            set((state) => ({
+              messages: state.messages.map((message) =>
+                message.id === messageId
+                  ? {
+                      ...message,
+                      subagents: (message.subagents ?? []).map((run) =>
+                        run.id === runId ? { ...run, ...next } : run,
+                      ),
+                    }
+                  : message,
+              ),
+            }));
+          window.setTimeout(
+            () => patch({ detail: "grep · src/router", toolCount: 2 }),
+            500,
+          );
+          window.setTimeout(
+            () =>
+              patch({
+                status: "waiting",
+                detail: "Waiting for command approval: npm test",
+                toolCount: 2,
+              }),
+            1_500,
+          );
+          window.setTimeout(
+            () =>
+              patch({
+                status: "running",
+                detail: "Running the focused test",
+                toolCount: 3,
+              }),
+            2_600,
+          );
+          window.setTimeout(
+            () =>
+              patch({
+                status: "done",
+                detail: "",
+                toolCount: 3,
+                elapsedMs: 3_800,
+                result:
+                  "The focused test passes. The full suite failure is in a docs " +
+                  "version check, not the sub-agent path.",
+              }),
+            3_800,
+          );
+        }
+        get().notify(
+          action === "live"
+            ? "Mounted a live sub-agent card — running → waiting → done."
+            : "Mounted sub-agent fixture cards (not saved).",
+        );
+        return true;
+      }
+
       case "tooltest": {
         const diff = [
           "--- a/src/App.tsx",
@@ -1775,6 +2459,185 @@ export const useChat = create<ChatState>((set, get) => ({
             },
           ],
         }));
+        return true;
+      }
+
+      case "preview": {
+        const mode = arg.trim().toLowerCase();
+        if (!mode) {
+          requestPreview();
+          return true;
+        }
+        if (mode === "code") {
+          requestPreview({ view: "code" });
+          return true;
+        }
+        if (mode === "close" || mode === "stop") {
+          requestPreview({ close: true });
+          return true;
+        }
+        if (mode === "versions") {
+          try {
+            const root = (await api.getAgentWorkspace()).root || "";
+            const current = await api.getPreview(root);
+            const entry = current.preview?.entry || current.preview?.target || "";
+            if (!entry) {
+              panel("Preview versions", "Start a preview first — /preview");
+              return true;
+            }
+            const { items } = await api.getPreviewVersions(root, entry);
+            panel(
+              "Preview versions",
+              items.length
+                ? [
+                    entry,
+                    "",
+                    ...items.map(
+                      (item, index) =>
+                        `v${items.length - index} · ${new Date(item.saved).toLocaleString()} · ${item.bytes} bytes`,
+                    ),
+                  ].join("\n")
+                : `No saved versions for ${entry} yet.`,
+            );
+          } catch (error) {
+            panel(
+              "Preview versions",
+              error instanceof Error ? error.message : "Could not read versions.",
+            );
+          }
+          return true;
+        }
+        panel("Preview", "Usage: /preview [code|versions|close]");
+        return true;
+      }
+
+      case "previewtest": {
+        const wanted = arg.trim();
+        let workspace = "";
+        try {
+          workspace = (await api.getAgentWorkspace()).root;
+        } catch (error) {
+          panel("Preview test", (error as Error).message);
+          return true;
+        }
+        if (!workspace) {
+          panel("Preview test", "No Agent workspace is selected.");
+          return true;
+        }
+
+        if (wanted.toLowerCase() === "stop") {
+          try {
+            const stopped = await api.stopPreview(workspace);
+            panel(
+              "Preview test",
+              stopped.stopped
+                ? `Stopped the preview in ${workspace}.\nThe inline card should now read Ended.`
+                : "No preview was running in this workspace.",
+            );
+          } catch (error) {
+            panel("Preview test", (error as Error).message);
+          }
+          return true;
+        }
+
+        const runMatch = /^run\s+([\s\S]+)$/i.exec(wanted);
+        const command = runMatch?.[1].trim() ?? "";
+        if (/^run\b/i.test(wanted) && !command) {
+          panel("Preview test", "Usage: /previewtest run <command>");
+          return true;
+        }
+
+        set({ debugPanel: null });
+        try {
+          let preview: PreviewData | null = null;
+          if (command) {
+            panel("Preview test", `Starting…\n\n${command}`);
+            const started = await api.startPreview(workspace, { command, timeout: 45 });
+            preview = started.preview;
+          } else {
+            const suggestions = await api.getPreviewSuggestions(workspace);
+            if (!suggestions.files.length) {
+              panel(
+                "Preview test",
+                [
+                  "No HTML page found in this workspace.",
+                  "Run /previewtest run <command> to start an app or dev server.",
+                  suggestions.commands.length
+                    ? `Project commands: ${suggestions.commands
+                        .slice(0, 3)
+                        .map((entry) => entry.command)
+                        .join(" · ")}`
+                    : "",
+                ]
+                  .filter(Boolean)
+                  .join("\n"),
+              );
+              return true;
+            }
+            const match = wanted
+              ? suggestions.files.find(
+                  (entry) => entry.path === wanted || entry.name === wanted,
+                )
+              : suggestions.files[0];
+            const target = match?.path ?? wanted;
+            const started = await api.startPreview(workspace, { target });
+            preview = started.preview;
+          }
+
+          if (preview?.status === "starting") {
+            preview = await settlePreview(workspace, 53_000);
+          }
+          if (!preview) throw new Error("The preview API returned no state.");
+          if (preview.status !== "ready" || !preview.url) {
+            panel(
+              "Preview test",
+              [
+                "The preview did not become ready.",
+                preview.error || "",
+                preview.output ? `\n${preview.output.slice(-1200)}` : "",
+              ]
+                .filter(Boolean)
+                .join("\n"),
+            );
+            return true;
+          }
+
+          const card = previewFixture(preview);
+          const opened = requestPreview({ workspace: preview.root, url: preview.url });
+          set((state) => ({
+            messages: [
+              ...state.messages,
+              {
+                id: uid(),
+                role: "assistant" as const,
+                content:
+                  "**Preview test** — a synthetic `preview` call. The card below is the " +
+                  "same live frame a model gets; check reload, Open, and Ended. " +
+                  "Run `/previewtest stop` to test the ended state.",
+                createdAt: Date.now(),
+                tools: [card],
+              },
+            ],
+          }));
+          if (opened) {
+            // The command preview posts a "Starting…" panel while it boots; the
+            // canvas replaces the transcript, so clear it before opening.
+            set({ debugPanel: null });
+          } else {
+            panel(
+              "Preview test",
+              [
+                `Live at ${preview.url}`,
+                `${preview.mode === "command" ? "Command" : "Static"} preview in ${preview.root}.`,
+                "",
+                "Inline card added to the transcript. The full canvas is available in the Agent view.",
+              ].join("\n"),
+            );
+          }
+          get().notify(opened ? "Preview test opened." : "Preview test card added.");
+        } catch (error) {
+          panel("Preview test", (error as Error).message);
+        }
         return true;
       }
 
@@ -2173,14 +3036,6 @@ export const useChat = create<ChatState>((set, get) => ({
     }
   },
 
-  loadRecent: async () => {
-    try {
-      set({ recent: await api.recentSummaries(3) });
-    } catch {
-      /* recall is a nicety; never break the welcome screen over it */
-    }
-  },
-
   loadSkills: async () => {
     try {
       const { skills, user_dir, project_dir } = await api.listSkills();
@@ -2239,7 +3094,6 @@ export const useChat = create<ChatState>((set, get) => ({
       );
 
       await get().loadSessions();
-      await get().loadRecent();
       await get().openSession(session_id);
     } catch (error) {
       set({ error: (error as Error).message });
@@ -2298,6 +3152,28 @@ export const useChat = create<ChatState>((set, get) => ({
     const attached = options?.content ? [] : get().attachedSkills;
     if ((!trimmed && attached.length === 0 && !options?.content) || get().streaming)
       return;
+
+    // Images are only meaningful to a model that can see them. This also catches
+    // a switch to a text-only model after images were already attached.
+    const pendingImages = get().attachments.some((file) => Boolean(file.previewUrl));
+    const visionInfo = get().status?.model_info;
+    if (
+      pendingImages &&
+      (!visionInfo?.vision || visionInfo.vision_state === "probing")
+    ) {
+      set({ error: visionUnavailableMessage(get().status) });
+      return;
+    }
+
+    // A normal chat writes in the project it was opened from, never the folder
+    // an Agent task switched to. Agent runs set surface="agent" and keep theirs.
+    if (get().surface === "chat") {
+      try {
+        await api.resetAgentWorkspace();
+      } catch {
+        /* keep the current root; the write guard still applies */
+      }
+    }
 
     // Edit-and-resend: rewind the saved session so the replaced message and
     // everything after it are gone before the new text goes out.
@@ -2391,6 +3267,7 @@ export const useChat = create<ChatState>((set, get) => ({
       streaming: true,
       error: null,
       approval: null,
+      commandApproval: null,
       draft: "",
       attachments: [],
       attachedSkills: options?.content ? state.attachedSkills : [],
@@ -2428,6 +3305,17 @@ export const useChat = create<ChatState>((set, get) => ({
                 messages: patchLast(state.messages, (m) => ({
                   ...m,
                   thinking: (m.thinking ?? "") + event.text,
+                  // A chunk after the phase closed belongs to a new one: the
+                  // model reasoned again after a tool result.
+                  thoughts: m.thinkingPending
+                    ? (m.thoughts ?? []).map((seg, i, all) =>
+                        i === all.length - 1 ? { ...seg, text: seg.text + event.text } : seg,
+                      )
+                    : [
+                        ...(m.thoughts ?? []),
+                        { text: event.text, startedAt: Date.now() },
+                      ],
+                  thinkingPending: true,
                   thoughtStartedAt: m.thoughtStartedAt ?? thoughtStartedAt ?? undefined,
                 })),
               }));
@@ -2437,6 +3325,9 @@ export const useChat = create<ChatState>((set, get) => ({
                 messages: patchLast(state.messages, (m) => ({
                   ...m,
                   content: m.content + event.text,
+                  // The first visible token ends the reasoning phase.
+                  thinkingPending: false,
+                  thoughts: closeThoughts(m.thoughts),
                   thoughtMs: reasoningElapsed() ?? m.thoughtMs,
                 })),
               }));
@@ -2447,9 +3338,18 @@ export const useChat = create<ChatState>((set, get) => ({
                 messages: patchLast(state.messages, (m) => {
                   const tools = m.tools ? [...m.tools] : [];
                   const index = tools.findIndex((tool) => tool.id === patch.id);
+                  // The phase that just finished thinking is the one that asked
+                  // for this call; without it every tool lands after all thoughts.
+                  const phase = Math.max(0, (m.thoughts?.length ?? 1) - 1);
                   if (index >= 0) tools[index] = { ...tools[index], ...patch };
-                  else tools.push(patch);
-                  return { ...m, tools };
+                  else tools.push({ ...patch, phase });
+                  // A tool call can only land after the round finished thinking.
+                  return {
+                    ...m,
+                    tools,
+                    thinkingPending: false,
+                    thoughts: closeThoughts(m.thoughts),
+                  };
                 }),
               }));
               break;
@@ -2483,6 +3383,53 @@ export const useChat = create<ChatState>((set, get) => ({
                 })),
               }));
               break;
+            case "command":
+              set({
+                commandApproval: {
+                  id: event.id,
+                  toolId: event.tool_id,
+                  tool: event.tool,
+                  command: event.command,
+                  cwd: event.cwd,
+                  shell: event.shell,
+                  timeout: event.timeout,
+                  sessionId: event.session_id,
+                  source: event.source,
+                  subagentId: event.subagent_id,
+                  subagentTitle: event.subagent_title,
+                },
+              });
+              break;
+            case "subagent": {
+              set((state) => ({
+                messages: patchLast(state.messages, (m) => {
+                  const list = m.subagents ? [...m.subagents] : [];
+                  const index = list.findIndex((run) => run.id === event.id);
+                  const previous = index >= 0 ? list[index] : null;
+                  const next: SubagentRun = {
+                    ...(previous ?? {
+                      id: event.id,
+                      title: event.title,
+                      goal: event.goal ?? "",
+                      status: "running",
+                      started: event.started,
+                    }),
+                    title: event.title || previous?.title || "Sub-agent",
+                    status: event.status ?? previous?.status ?? "running",
+                    goal: event.goal ?? previous?.goal ?? "",
+                    detail: event.detail ?? previous?.detail,
+                    result: event.result ?? previous?.result,
+                    error: event.error ?? previous?.error,
+                    elapsedMs: event.elapsed_ms ?? previous?.elapsedMs,
+                    toolCount: event.tool_count ?? previous?.toolCount,
+                  };
+                  if (index >= 0) list[index] = next;
+                  else list.push(next);
+                  return { ...m, subagents: list };
+                }),
+              }));
+              break;
+            }
             case "plan":
               set({
                 planApproval: {
@@ -2495,11 +3442,13 @@ export const useChat = create<ChatState>((set, get) => ({
             case "done":
               set((state) => ({
                 approval: null,
+                commandApproval: null,
                 planApproval: null,
                 messages: patchLast(state.messages, (m) => ({
                   ...m,
                   content: event.text || m.content,
                   streaming: false,
+                  finishedAt: Date.now(),
                   durationMs: Date.now() - startedAt,
                   thoughtMs: reasoningElapsed() ?? m.thoughtMs,
                 })),
@@ -2528,12 +3477,15 @@ export const useChat = create<ChatState>((set, get) => ({
             case "error":
               set((state) => ({
                 error: event.message,
+                sessionId: event.session_id || state.sessionId,
                 approval: null,
+                commandApproval: null,
                 planApproval: null,
                 messages: patchLast(state.messages, (m) => ({
                   ...m,
                   streaming: false,
                   failed: true,
+                  finishedAt: Date.now(),
                   durationMs: Date.now() - startedAt,
                   thoughtMs: reasoningElapsed() ?? m.thoughtMs,
                   content: m.content || event.message,
@@ -2541,6 +3493,11 @@ export const useChat = create<ChatState>((set, get) => ({
                     tool.status === "running"
                       ? { ...tool, status: "failed" as const }
                       : tool,
+                  ),
+                  subagents: m.subagents?.map((run) =>
+                    run.status === "running" || run.status === "waiting"
+                      ? { ...run, status: "failed" as const, error: event.message }
+                      : run,
                   ),
                 })),
               }));
@@ -2552,6 +3509,11 @@ export const useChat = create<ChatState>((set, get) => ({
         imagePayload,
         display,
         get().verbosity,
+        Boolean(options?.fullAccess),
+        Boolean(options?.autoApproveWrites),
+        options?.agentTaskId,
+        options?.workspace,
+        options?.systemAddendum,
       );
     } catch (error) {
       const aborted = (error as Error).name === "AbortError";
@@ -2563,6 +3525,7 @@ export const useChat = create<ChatState>((set, get) => ({
                 ...m,
                 streaming: false,
                 failed: !aborted,
+                finishedAt: Date.now(),
                 durationMs: Date.now() - startedAt,
                 thoughtMs: reasoningElapsed() ?? m.thoughtMs,
                 content: m.content || (aborted ? "" : (error as Error).message),
@@ -2572,7 +3535,7 @@ export const useChat = create<ChatState>((set, get) => ({
       }));
     } finally {
       controller = null;
-      set({ streaming: false, approval: null, planApproval: null });
+      set({ streaming: false, approval: null, commandApproval: null, planApproval: null });
       get().commitFork();
       get().commitContinue();
       void get().refreshStatus();
@@ -2781,7 +3744,7 @@ export const useChat = create<ChatState>((set, get) => ({
     // The port and token are new, so both caches have to go.
     resetApi();
     resetSidecar();
-    set({ sidecarDown: null, booted: false });
+    set({ sidecarDown: null, phase: "shell", booted: false });
     await get().boot();
   },
 
@@ -2797,6 +3760,7 @@ export const useChat = create<ChatState>((set, get) => ({
       attachedSkills: [],
       editingId: null,
       serverUsage: null,
+      contextUsage: null,
       // New chat belongs to the chat surface, not whichever workspace panel
       // happened to be open when it was pressed.
       workspaceView: null,
@@ -2808,7 +3772,7 @@ export const useChat = create<ChatState>((set, get) => ({
 
   setTheme: (theme) => {
     localStorage.setItem(THEME_KEY, theme);
-    document.documentElement.dataset.theme = theme;
+    applyTheme(theme);
     set({ theme });
   },
 
@@ -2918,10 +3882,10 @@ export const useChat = create<ChatState>((set, get) => ({
   },
 
   addImages: async () => {
-    if (!get().status?.model_info?.vision) {
-      set({
-        error: "The loaded model does not support image input.",
-      });
+    const state = get();
+    const info = state.status?.model_info;
+    if (!info?.vision || info.vision_state === "probing") {
+      set({ error: visionUnavailableMessage(state.status) });
       return;
     }
 
@@ -2936,6 +3900,55 @@ export const useChat = create<ChatState>((set, get) => ({
     }
 
     await ingestPaths(paths, get().attachments, set, true);
+  },
+
+  addImageFiles: async (files) => {
+    const state = get();
+    if (files.length === 0) return;
+
+    const info = state.status?.model_info;
+    if (!info?.vision || info.vision_state === "probing") {
+      set({ error: visionUnavailableMessage(state.status) });
+      return;
+    }
+
+    const room = MAX_ATTACHMENTS - state.attachments.length;
+    if (room <= 0) {
+      set({ error: `Up to ${MAX_ATTACHMENTS} attachments per message.` });
+      return;
+    }
+
+    const added: Attachment[] = [];
+    const failures: string[] = [];
+
+    for (const [index, file] of files.slice(0, room).entries()) {
+      if (!file.type.startsWith("image/")) continue;
+      const source = await readImageFile(file);
+      if (!source) {
+        failures.push(`${file.name || "Image"} — could not be read`);
+        continue;
+      }
+      const name = file.name.trim() || `Pasted image ${index + 1}.png`;
+      added.push({
+        id: uid(),
+        name,
+        path: name,
+        size: file.size,
+        content: "",
+        truncated: false,
+        previewUrl: await prepareImageDataUrl(source),
+      });
+    }
+
+    if (added.length > 0) {
+      set((current) => ({
+        attachments: [...current.attachments, ...added],
+        error: null,
+      }));
+    }
+    if (failures.length > 0) {
+      set({ error: failures.join("; ") });
+    }
   },
 
   attachPaths: async (paths) => {
@@ -2988,6 +4001,11 @@ export const useChat = create<ChatState>((set, get) => ({
       await api.reloadSettings();
       set({ status: await api.getStatus(), settingsOpen: false, error: null });
 
+      // Checkpoint labels are produced by the backend from the settings just
+      // saved; refresh both lists so the picker reflects the toggle at once.
+      void get().loadModels();
+      void get().loadRecentModels();
+
       const theme = (patch.appearance as { theme?: string } | undefined)?.theme;
       if (theme && (THEMES as string[]).includes(theme)) {
         get().setTheme(theme as ThemeName);
@@ -3002,16 +4020,25 @@ export const useChat = create<ChatState>((set, get) => ({
       }
 
       // Saving a different checkpoint (or device) has to actually load it —
-      // the dialog tells the user it does.
-      if (nextPath && (nextPath !== previousPath || nextDevice !== previousDevice)) {
+      // the dialog tells the user it does. Only an explicit `checkpoint` in the
+      // patch counts: the panel omits it when the field was not touched.
+      const askedForCheckpoint =
+        typeof patch.checkpoint === "string" || typeof patch.device === "string";
+      if (askedForCheckpoint && nextPath && (nextPath !== previousPath || nextDevice !== previousDevice)) {
         await api.loadModel(nextPath, nextDevice || undefined);
         set({ status: await api.getStatus() });
         startPolling(set);
         void get().loadRecentModels();
       }
     } catch (error) {
-      // Keep the dialog open — a failed save behind a closing modal is invisible.
-      set({ settingsError: (error as Error).message });
+      const message = (error as Error).message;
+      const dialogWasOpen = get().settingsOpen;
+      set({ settingsError: message });
+      // A checkpoint/device change reloads the model AFTER the dialog closes,
+      // so a failure there has no visible surface unless we raise a toast.
+      if (!dialogWasOpen) {
+        get().notify(`Settings saved, but the model could not reload: ${message}`);
+      }
     }
   },
 
@@ -3094,6 +4121,19 @@ export const useChat = create<ChatState>((set, get) => ({
     }
   },
 
+  setSurface: (surface) => {
+    if (get().surface === surface) return;
+    set({
+      surface,
+      // Each surface keeps its own choice: Chat on by default, Agent off.
+      statusBarOpen: get().statusBarBySurface[surface] ?? true,
+      surfaceEpoch: get().surfaceEpoch + 1,
+      // The Agent surface owns its own rail; a hidden workspace panel would
+      // otherwise reopen the moment the user returns to Chat.
+      ...(surface === "agent" ? { workspaceView: null } : {}),
+    });
+  },
+
   openWorkspace: (view) =>
     set((state) => ({ workspaceView: state.workspaceView === view ? null : view })),
 
@@ -3158,7 +4198,14 @@ export const useChat = create<ChatState>((set, get) => ({
 
   closeProfile: () => set({ profileOpen: false }),
 
-  toggleStatusBar: () => set((state) => ({ statusBarOpen: !state.statusBarOpen })),
+  toggleStatusBar: () =>
+    set((state) => {
+      const open = !state.statusBarOpen;
+      return {
+        statusBarOpen: open,
+        statusBarBySurface: { ...state.statusBarBySurface, [state.surface]: open },
+      };
+    }),
 
   saveProfile: async (username, details, avatar, removeAvatar) => {
     try {
@@ -3181,21 +4228,36 @@ export const useChat = create<ChatState>((set, get) => ({
 
 function startPolling(set: (partial: Partial<ChatState>) => void): void {
   if (pollTimer !== null) window.clearInterval(pollTimer);
+  // A cold or busy machine can take minutes to build a model. Poll until the
+  // load actually settles — a wall-clock deadline here left the loader frozen
+  // on "Copying checkpoint weights…" long after the sidecar had finished, so
+  // the UI only ever showed stale progress.
+  const giveUpAt = Date.now() + 20 * 60_000;
+  let failures = 0;
 
   pollTimer = window.setInterval(async () => {
     try {
       const status = await api.getStatus();
+      failures = 0;
       set({ status });
-      if (status.load.status === "ready" || status.load.status === "error") {
+      const visionPending = status.model_info.vision_state === "probing";
+      const loadSettled =
+        status.load.status === "ready" || status.load.status === "error";
+      if ((loadSettled && !visionPending) || Date.now() >= giveUpAt) {
         if (pollTimer !== null) window.clearInterval(pollTimer);
         pollTimer = null;
       }
     } catch {
-      if (pollTimer !== null) window.clearInterval(pollTimer);
-      pollTimer = null;
+      // One dropped request must not freeze the loader; give up only after
+      // several in a row.
+      failures += 1;
+      if (failures >= 5) {
+        if (pollTimer !== null) window.clearInterval(pollTimer);
+        pollTimer = null;
+      }
     }
   }, 800);
 }
 
 // Apply the stored theme before first paint.
-document.documentElement.dataset.theme = initialTheme();
+applyTheme(initialTheme());

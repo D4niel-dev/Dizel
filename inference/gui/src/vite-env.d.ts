@@ -6,7 +6,7 @@ declare global {
   interface Window {
     dizel?: {
       platform: string;
-      getSidecar(): Promise<SidecarInfo | null>;
+      getSidecar(): Promise<{ info: SidecarInfo | null; error: string }>;
       onSidecarReady(cb: (info: SidecarInfo) => void): () => void;
       onSidecarError(cb: (message: string) => void): () => void;
       attention(): void;
@@ -24,6 +24,7 @@ declare global {
         onMaximizeChange(cb: (maximized: boolean) => void): () => void;
       };
       openExternal(url: string): Promise<boolean>;
+      openInEditor(target: string): Promise<{ ok: boolean; error?: string }>;
       updates?: {
         getState(): Promise<UpdateState>;
         check(): Promise<UpdateState>;
@@ -36,6 +37,7 @@ declare global {
       readClipboardText(): Promise<string>;
       pickFiles(kind: "attachment" | "checkpoint" | "image"): Promise<string[]>;
       pickFolder(): Promise<string[]>;
+      pickDirectory(): Promise<string>;
       saveJson(
         defaultName: string,
         json: string,
@@ -58,6 +60,30 @@ declare global {
         contents: string;
       }): Promise<{ ok: boolean; path?: string; canceled?: boolean; error?: string }>;
       readTextFile(path: string): Promise<AttachmentFile>;
+      listDirectory(
+        path: string,
+        root: string,
+      ): Promise<{
+        ok: boolean;
+        root?: string;
+        path?: string;
+        entries?: { name: string; path: string; dir: boolean }[];
+        truncated?: boolean;
+        error?: string;
+      }>;
+      terminal: {
+        start(options: {
+          command: string;
+          cwd: string;
+          root: string;
+          shell: "powershell" | "cmd" | "bash";
+        }): Promise<{ ok: boolean; id?: string; error?: string }>;
+        stop(id: string): Promise<{ ok: boolean }>;
+        onData(
+          cb: (event: { id: string; stream: "stdout" | "stderr"; text: string }) => void,
+        ): () => void;
+        onExit(cb: (event: { id: string; code: number | null }) => void): () => void;
+      };
       systemStats(): Promise<SystemStats>;
       setZoom(factor: number): void;
     };

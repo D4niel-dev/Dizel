@@ -60,6 +60,9 @@ inference/dizel_ui/.dizel/
 !tsconfig.json
 # Benchmark cases are source, not generated data.
 !evaluation/benchmarks/core_benchmarks.json
+!evaluation/benchmarks/core_benchmarks_extra.json
+!evaluation/benchmarks/real_benchmarks.json
+!evaluation/benchmarks/public_benchmarks.json
 !capabilities.json
 !inference/gui/package.json
 !inference/gui/package-lock.json

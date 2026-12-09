@@ -5,6 +5,7 @@ export type IconName =
   | "compose"
   | "chat"
   | "folder"
+  | "monitor"
   | "file"
   | "pin"
   | "archive"
@@ -30,6 +31,10 @@ export type IconName =
   | "compare"
   | "bolt"
   | "listChecks"
+  | "hand"
+  | "shield"
+  | "shieldAlert"
+  | "gitBranch"
   | "refresh"
   | "check"
   | "download"
@@ -67,6 +72,13 @@ const shapes: Record<IconName, ReactNode> = {
     <path d="M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8z" />
   ),
   folder: <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />,
+  monitor: (
+    <>
+      <rect x="3" y="4" width="18" height="12" rx="2" />
+      <path d="M8.5 20h7" />
+      <path d="M12 16v4" />
+    </>
+  ),
   file: (
     <>
       <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
@@ -78,6 +90,30 @@ const shapes: Record<IconName, ReactNode> = {
       <path d="M12 3.5L21 19.5H3L12 3.5z" />
       <path d="M12 10v4" />
       <path d="M12 17h.01" />
+    </>
+  ),
+  hand: (
+    <>
+      <path d="M8 13V6.5a1.5 1.5 0 0 1 3 0V11" />
+      <path d="M11 11V5a1.5 1.5 0 0 1 3 0v6" />
+      <path d="M14 11V6.5a1.5 1.5 0 0 1 3 0V13c0 4.4-2.5 7.5-6.2 7.5-2.4 0-4-1.2-5.3-3.3L4 13.5a1.4 1.4 0 0 1 2.3-1.6L8 14" />
+    </>
+  ),
+  shield: <path d="M12 3.5l7 2.8v5.1c0 4.6-3 7.7-7 9.1-4-1.4-7-4.5-7-9.1V6.3z" />,
+  shieldAlert: (
+    <>
+      <path d="M12 3.5l7 2.8v5.1c0 4.6-3 7.7-7 9.1-4-1.4-7-4.5-7-9.1V6.3z" />
+      <path d="M12 8.5v4" />
+      <path d="M12 15.5h.01" />
+    </>
+  ),
+  gitBranch: (
+    <>
+      <circle cx="6" cy="5" r="2.2" />
+      <circle cx="6" cy="19" r="2.2" />
+      <circle cx="18" cy="7" r="2.2" />
+      <path d="M6 7.2v9.6" />
+      <path d="M18 9.2c0 4.2-3.2 5.6-6 5.8" />
     </>
   ),
   globe: (

@@ -1,16 +1,17 @@
-import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeHighlight from "rehype-highlight";
+import { useReducedMotion } from "../hooks/useReducedMotion";
 
-import type { Message, Prefs } from "../types";
+import type { Message, Prefs, ToolCall } from "../types";
 import { Icon } from "./Icon";
 import { ThinkingDots } from "./ThinkingDots";
+import { SubagentLog } from "./SubagentLog";
 import { ToolLog } from "./ToolLog";
-import { formatBytes } from "./AttachmentPreview";
+import { formatBytes } from "./attachmentMeta";
 import { MessageFeedbackControls } from "./MessageFeedbackControls";
-import { CompareDialog } from "./CompareDialog";
 import { modelName } from "../services/model";
 import { useChat } from "../store/chatStore";
 
@@ -63,7 +64,7 @@ function ExternalLink({ href, children }: { href?: string; children?: ReactNode 
   );
 }
 
-const Markdown = memo(function Markdown({
+export const Markdown = memo(function Markdown({
   text,
   highlight,
   live = false,
@@ -172,10 +173,12 @@ const TYPING_FACTORS: Record<Prefs["typingAnimation"], number> = {
  * so bursts catch up fast while the reader never trails far behind the model.
  */
 function useSmoothText(target: string, live: boolean, factor: number): string {
+  const reduced = useReducedMotion();
+  const effective = reduced ? 1 : factor;
   // Existing text at mount (session switch mid-stream) is shown at once; only a
   // message that started empty replays from zero as chunks arrive.
   const [count, setCount] = useState(() =>
-    live && factor < 1 && target.length === 0 ? 0 : target.length,
+    live && effective < 1 && target.length === 0 ? 0 : target.length,
   );
   const countRef = useRef(count);
   const liveRef = useRef(live);
@@ -185,7 +188,7 @@ function useSmoothText(target: string, live: boolean, factor: number): string {
   if (live) liveRef.current = true;
 
   useEffect(() => {
-    if (!liveRef.current || factor >= 1) {
+    if (!liveRef.current || effective >= 1) {
       countRef.current = target.length;
       setCount(target.length);
       return;
@@ -295,7 +298,14 @@ const THOUGHTS = [
 ];
 
 function formatThoughtClock(ms: number): string {
-  const total = Math.max(0, Math.floor(ms / 1000));
+  const safe = Math.max(0, ms);
+  // Under a second, a whole-second clock reads "0s" for every quick phase, so
+  // show one decimal instead: 0.4s. Clamped at 0.1 so it never says 0.0s.
+  if (safe < 1000) {
+    const tenths = Math.max(0.1, Math.round(safe / 100) / 10);
+    return `${tenths.toFixed(1)}s`;
+  }
+  const total = Math.round(safe / 1000);
   if (total < 60) return `${total}s`;
   const hours = Math.floor(total / 3600);
   const minutes = Math.floor((total % 3600) / 60);
@@ -306,6 +316,18 @@ function formatThoughtClock(ms: number): string {
 function thoughtLabel(pending: boolean, thoughtMs?: number): string {
   if (thoughtMs === undefined) return pending ? "Thinking" : "Thought";
   return `${pending ? "Thinking" : "Thought"} for ${formatThoughtClock(thoughtMs)}`;
+}
+
+/** 48_000 → "48s", 151_000 → "2m 31s". Rounded up so a fast turn never reads 0s. */
+function formatWork(ms: number): string {
+  const seconds = Math.max(1, Math.round(ms / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds % 60;
+  if (minutes < 60) return rest ? `${minutes}m ${rest}s` : `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  const left = minutes % 60;
+  return left ? `${hours}h ${left}m` : `${hours}h`;
 }
 
 function ThoughtBlock({
@@ -336,12 +358,19 @@ function ThoughtBlock({
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const followRef = useRef(true);
 
+  const userToggled = useRef(false);
+
   useEffect(() => {
     if (pending) {
       setOpen(true);
       setWasPending(true);
       followRef.current = true;
+      userToggled.current = false;
+      return;
     }
+    // Reasoning ended: fold the pane so the answer gets the room. A reader who
+    // opened it by hand keeps it open.
+    if (!userToggled.current) setOpen(false);
   }, [pending]);
 
   useEffect(() => {
@@ -384,7 +413,10 @@ function ThoughtBlock({
       <button
         type="button"
         className="think-head"
-        onClick={() => setOpen((value) => !value)}
+        onClick={() => {
+          userToggled.current = true;
+          setOpen((value) => !value);
+        }}
         aria-expanded={open}
         aria-controls={panelId}
         aria-label={
@@ -459,6 +491,7 @@ export function MessageBubble({
 }) {
   const regenerate = useChat((s) => s.regenerate);
   const streaming = useChat((s) => s.streaming);
+  const surface = useChat((s) => s.surface);
   const prefs = useChat((s) => s.prefs);
   const status = useChat((s) => s.status);
   const setPreview = useChat((s) => s.setPreview);
@@ -468,14 +501,38 @@ export function MessageBubble({
   const continueLast = useChat((s) => s.continueLast);
   const [copied, setCopied] = useState(false);
   const [speaking, setSpeaking] = useState(false);
-  const [comparing, setComparing] = useState(false);
   const holdMs = message.holdMs ?? 0;
   const [revealed, setRevealed] = useState(
     () => Date.now() - message.createdAt >= holdMs,
   );
   const [skipped, setSkipped] = useState(false);
   const [thought, setThought] = useState(0);
+  // The work header folds the tool log and reasoning away; the answer stays.
+  const [workOpen, setWorkOpen] = useState(true);
+  const workToggled = useRef(false);
+
+  useEffect(() => {
+    if (message.streaming) {
+      setWorkOpen(true);
+      workToggled.current = false;
+      return;
+    }
+    // Finished: fold the work so the answer is what you read first. A reader
+    // who opened it by hand keeps it open. Turns with no timing (a session
+    // saved before stamps existed) have no header to reopen them, so they stay
+    // open instead of becoming unreachable.
+    if (!workToggled.current && (message.finishedAt || message.durationMs)) {
+      setWorkOpen(false);
+    }
+  }, [message.streaming, message.finishedAt, message.durationMs]);
+  const [nowTick, setNowTick] = useState(() => Date.now());
   const holding = !revealed && !skipped && holdMs > 0;
+
+  useEffect(() => {
+    if (!message.streaming) return;
+    const id = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [message.streaming]);
 
   // A reasoning channel or inline  thinking tags mean the ThoughtBlock owns the
   // progress UI. Everything else keeps the older rotating-line indicator.
@@ -651,17 +708,81 @@ export function MessageBubble({
   const thoughtText = [streamed, parsed.thoughts, parsed.pending]
     .filter(Boolean)
     .join("\n\n");
+  // Reasoning is "pending" only until the first answer token. Without the
+  // store's flag the bubble looked like it was still thinking while its tools
+  // ran, which read as tools firing mid-thought.
   const isPending =
-    Boolean(message.streaming) && (Boolean(parsed.pending) || (streamed.length > 0 && !parsed.main));
+    Boolean(message.streaming) &&
+    (message.thinkingPending ??
+      (Boolean(parsed.pending) || (streamed.length > 0 && !parsed.main)));
 
   // Reasoning gets the ThoughtBlock; everything else keeps the older rotating
   // line while it waits for the first answer token.
-  const hasThought = Boolean(thoughtText);
+  // One block per reasoning phase. Older messages only carry a single string,
+  // so they fall back to one segment.
+  const thoughtSegments =
+    view.thoughts && view.thoughts.length > 0
+      ? view.thoughts
+      : thoughtText
+        ? [
+            {
+              text: thoughtText,
+              startedAt: view.thoughtStartedAt ?? 0,
+              ms: view.thoughtMs,
+            },
+          ]
+        : [];
+  const hasThought = thoughtSegments.length > 0;
   const tools = view.tools ?? [];
   const hasTools = tools.length > 0;
+
+  // One group per reasoning phase: the thought, then the tools it produced.
+  // Reading order then matches what actually happened — think, act, think, act.
+  const phaseGroups: { thought?: (typeof thoughtSegments)[number]; tools: ToolCall[] }[] =
+    thoughtSegments.map((segment) => ({ thought: segment, tools: [] }));
+  if (phaseGroups.length === 0 && tools.length > 0) phaseGroups.push({ tools: [] });
+  tools.forEach((tool) => {
+    const index = Math.min(Math.max(tool.phase ?? 0, 0), phaseGroups.length - 1);
+    phaseGroups[index].tools.push(tool);
+  });
+  const subagents = view.subagents ?? [];
+  const hasSubagents = subagents.length > 0;
   const waitingForText =
-    Boolean(message.streaming) && !parsed.main && !hasThought && !hasTools;
-  const showGenerating = !hasThought && !hasTools && (holding || waitingForText);
+    Boolean(message.streaming) && !parsed.main && !hasThought && !hasTools && !hasSubagents;
+
+  // Whole turn, tool rounds included: the bubble is created with the first
+  // token and stamped when streaming ends.
+  // Restored sessions predate `finishedAt`; their per-round duration is the
+  // best fallback, so a reopened chat still reads "Worked for 7s".
+  const finishedAt =
+    message.finishedAt ??
+    (message.streaming
+      ? nowTick
+      : message.durationMs
+        ? message.createdAt + message.durationMs
+        : 0);
+  const workMs = finishedAt ? Math.max(0, finishedAt - message.createdAt) : 0;
+  // The Agent tab runs a task; the Chat tab answers a question. "Worked for"
+  // over a plain reply reads like a timesheet, so the wording follows the
+  // surface and a quick chat turn gets no line at all.
+  const isAgentSurface = surface === "agent";
+  const workLabel = message.streaming
+    ? isAgentSurface
+      ? "Working for"
+      : "Replying…"
+    : message.failed
+      ? "Stopped after"
+      : isAgentSurface
+        ? "Worked for"
+        : "Replied in";
+  const workBody = hasThought || hasTools || hasSubagents;
+  // Agent: the clock is part of the task. Chat: only a turn worth explaining —
+  // something happened (tools, reasoning) or it took real time.
+  const showWork = isAgentSurface
+    ? message.streaming || workMs > 0
+    : workBody || workMs >= 3000;
+  const showGenerating =
+    !hasThought && !hasTools && !hasSubagents && (holding || waitingForText);
 
   // `max_new_tokens` cuts a reply wherever the budget runs out, which in practice
   // is mid-word. A finished sentence ends in punctuation; a truncated one does not.
@@ -680,6 +801,39 @@ export function MessageBubble({
       }
       data-mid={message.id}
     >
+      {showWork && (
+        <div className="msg-work">
+          <button
+            type="button"
+            className={"msg-work-head" + (workBody ? " is-toggle" : "")}
+            onClick={() => {
+              if (!workBody) return;
+              workToggled.current = true;
+              setWorkOpen((open) => !open);
+            }}
+            aria-expanded={workBody ? workOpen : undefined}
+            aria-label={workBody ? (workOpen ? "Collapse the work" : "Expand the work") : undefined}
+            disabled={!workBody}
+          >
+            {message.streaming ? (
+              <span className="ag-spinner msg-work-spin" aria-hidden="true" />
+            ) : (
+              <Icon name={message.failed ? "alert" : "check"} size={12} />
+            )}
+            <span className="msg-work-time">
+              {workLabel} {formatWork(workMs)}
+            </span>
+            {workBody && (
+              <Icon
+                name="chevronDown"
+                size={12}
+                className={"msg-work-caret" + (workOpen ? " is-open" : "")}
+              />
+            )}
+          </button>
+        </div>
+      )}
+
       {showGenerating &&
         (holding ? (
           <button
@@ -703,17 +857,26 @@ export function MessageBubble({
           </div>
         ))}
 
-      {hasThought && (
-        <ThoughtBlock
-          text={thoughtText}
-          pending={isPending}
-          thoughtMs={view.thoughtMs}
-          thoughtStartedAt={view.thoughtStartedAt}
-          highlight={prefs.syntaxHighlight}
-        />
-      )}
+      {workOpen && (
+        <>
+          {phaseGroups.map((group, index) => (
+            <Fragment key={`phase-${index}`}>
+              {group.thought && (
+                <ThoughtBlock
+                  text={group.thought.text}
+                  pending={isPending && index === phaseGroups.length - 1}
+                  thoughtMs={group.thought.ms}
+                  thoughtStartedAt={group.thought.startedAt || undefined}
+                  highlight={prefs.syntaxHighlight}
+                />
+              )}
+              {group.tools.length > 0 && <ToolLog tools={group.tools} />}
+            </Fragment>
+          ))}
 
-      {hasTools && <ToolLog tools={tools} />}
+          {hasSubagents && <SubagentLog runs={subagents} />}
+        </>
+      )}
 
       {!holding && parsed.main && (
         <Markdown
@@ -785,7 +948,7 @@ export function MessageBubble({
               </button>
               <button
                 className="sib-btn sib-compare"
-                onClick={() => setComparing(true)}
+                onClick={() => useChat.getState().openCompare(message.id)}
                 title="Compare versions"
                 aria-label="Compare versions"
               >
@@ -799,13 +962,6 @@ export function MessageBubble({
         </div>
       )}
 
-      {comparing && siblings && siblings.length > 1 && (
-        <CompareDialog
-          versions={siblings}
-          currentIndex={message.siblingIndex ?? 0}
-          onClose={() => setComparing(false)}
-        />
-      )}
     </div>
   );
 }

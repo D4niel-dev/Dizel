@@ -27,7 +27,7 @@ if REPO_ROOT not in sys.path:
 
 import torch
 
-from configs.v16_flash import ModelConfigV16Flash
+from configs.v16_flash import PREVIEW_M1_435M_ARCH, ModelConfigV16Flash
 from model.architecture import DizelLM
 
 torch.manual_seed(0)
@@ -83,8 +83,12 @@ def test_a_full_config_estimates():
     total = cfg.param_estimate()
     active = cfg.active_param_estimate()
     print(f"[a] total={total:,}  active={active:,}")
-    assert total == 435_284_736, total
-    assert active == 293_726_976, active
+    assert total == 1_552_581_632, total
+    assert active == 759_858_176, active
+
+    m1_cfg = ModelConfigV16Flash(**PREVIEW_M1_435M_ARCH)
+    assert m1_cfg.param_estimate() == 435_284_736, m1_cfg.param_estimate()
+    assert m1_cfg.active_param_estimate() == 293_726_976, m1_cfg.active_param_estimate()
 
 
 def test_b_forward_with_aux(model, cfg, idx, targets):

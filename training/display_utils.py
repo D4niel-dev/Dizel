@@ -149,6 +149,19 @@ def _loss_style(loss: float) -> str:
 
 # ── Training step log (old-style, real timers) ───────────────────
 
+def window_token_count(steps, window_tokens=None, tokens_per_step=None):
+    """Tokens for the current log window, or ``None`` if unknown.
+
+    Trainers that pad dynamically (SFT/KD/DPO/GRPO) pass the real count; the
+    packed pretrainer leaves it out and gets ``steps * tokens_per_step``.
+    """
+    if window_tokens is not None:
+        return int(window_tokens)
+    if tokens_per_step:
+        return int(steps) * int(tokens_per_step)
+    return None
+
+
 class StepMeter:
     """
     Old-style per-step log lines — no progress bar, no rich Live.
@@ -161,7 +174,11 @@ class StepMeter:
     Every timer is a real wall-clock measurement:
       - window   : seconds since the previous update (or run start)
       - it/s     : steps in this window / window seconds
-      - tok/s    : tokens in this window / window seconds (needs tokens_per_step)
+      - tok/s    : real tokens in this window / window seconds.  Pass
+                   ``tokens=`` from the trainer whenever sequences are padded
+                   dynamically; a padded sequence is shorter than ``ctx_len``,
+                   so ``steps * tokens_per_step`` overstates throughput.
+                   Omitting ``tokens`` keeps the packed-batch estimate.
       - elapsed  : total run time since StepMeter was created
       - ETA      : remaining steps / overall it/s
 
@@ -191,7 +208,8 @@ class StepMeter:
                val_loss: Optional[float] = None,
                lr: Optional[float] = None,
                acc: Optional[float] = None,
-               extra: Optional[str] = None) -> None:
+               extra: Optional[str] = None,
+               tokens: Optional[int] = None) -> None:
         now = time.time()
         window = (now - self._t_start) if self._t_prev is None else (now - self._t_prev)
         steps = max(step - self._step_prev, 1)
@@ -219,8 +237,11 @@ class StepMeter:
             parts.append(f"{D}acc{R} {_Style.GREEN}{acc:.2%}{R}")
         parts.append(f"{D}{window:.1f}s/{steps}st{R}")
         parts.append(f"{D}{it_s:.2f} it/s{R}")
-        if self.tokens_per_step:
-            tok_s = steps * self.tokens_per_step / max(window, 1e-9)
+        token_count = window_token_count(
+            steps, tokens, self.tokens_per_step
+        )
+        if token_count is not None:
+            tok_s = token_count / max(window, 1e-9)
             tok_str = f"{tok_s/1e3:.1f}k" if tok_s >= 1e3 else f"{tok_s:.0f}"
             parts.append(f"{D}{tok_str} tok/s{R}")
         parts.append(f"{D}elapsed {_fmt_duration(elapsed)}{R}")

@@ -38,7 +38,7 @@ The app runs **Dizel 1.5** today. **Dizel 1.6 Flash Preview** is training in pub
 
 > **Release tags version the app, not the model.** A `v2.x.x` release is the desktop and terminal inference clients plus their shared sidecar — not a model release. The model stays **Dizel 1.5** (with **1.6 Flash Preview** training); model versions live in `model/dizel_info.py` and are tracked separately from the app version.
 
-> **Status in one line:** v1.5 is shipped and published as F16. v1.6 Flash Preview is a 435.3M-parameter sparse MoE at step 16,500 of 45,777. Nothing from v1.6 is a release yet.
+> **Status in one line:** v1.5 is shipped and published as F16. v1.6 Flash Preview is a 435.3M-parameter sparse MoE at step 20,500 of 45,777. Nothing from v1.6 is a release yet.
 
 ---
 
@@ -66,10 +66,10 @@ The app runs **Dizel 1.5** today. **Dizel 1.6 Flash Preview** is training in pub
 | Metric          | Value                                                       |
 | --------------- | ----------------------------------------------------------- |
 | Run             | `dizel-1.6-preview-m1-pretrain`                             |
-| Progress        | 16,500 / 45,777 steps (36.0%)                               |
-| Tokens          | 1.081B / 3B                                                 |
-| Bits per byte   | **1.1236** on the fixed 500-document holdout (step 10,500)  |
-| Validation loss | 3.3158 at step 16,500                                       |
+| Progress        | 20,500 / 45,777 steps (44.8%)                               |
+| Tokens          | 1.343B / 3B                                                 |
+| Bits per byte   | **1.0624** on the fixed 500-document holdout (step 20,500)  |
+| Validation loss | 3.2601 at step 20,500                                       |
 | Throughput      | ~21 s/step on the current T4 run                            |
 | Checkpoint      | Best snapshot synced to Drive; local copy in `checkpoints/` |
 
@@ -79,7 +79,7 @@ The local `checkpoints/dizel-1.6-preview-m1-best.pt` is a **pretrain snapshot fo
 
 ## What's new
 
-**Current maintenance release:** v2.0.4 (2026-11-22) adds the context panel, a session digest, Fast reply speeds, a working response-length control, a System theme and a modernized evaluation framework. See [CHANGELOG.md](CHANGELOG.md) for the full list.
+**Current maintenance release:** v2.0.5 (2026-12-09) adds an Agent surface beside Chat — a goal plus a folder becomes a persisted task with a live plan, tool activity, deliverables, approvals and follow-up — and mode scorecards that score Fast, Turbo, Ultrafast, Coding, Planning and Deep thinking on their own case sets. See [CHANGELOG.md](CHANGELOG.md) for the full list.
 
 ### 1. The desktop app is Electron now (v2.0.0)
 
@@ -153,12 +153,13 @@ Q4_K_M and Q8_0 conversions were evaluated and **rejected** for release. Do not 
 
 The remaining path is fixed:
 
-1. Finish Phase A pretraining: 45,777 steps / 3B tokens at 65,536 tokens per step.
-2. Run SFT: 3,000 steps on the ChatML assistant-only mix.
-3. Run token-level KD: 2,000 steps from `Qwen/Qwen2.5-0.5B-Instruct`, KL weight 0.5, temperature 2.0.
-4. Run optional DPO: 1,000 steps, experimental. The pairs are scored offline with the Skywork reward model before training.
-5. Validate every resume and Drive save from a fresh runtime.
-6. Run the fixed BPB, behavioral, safety, speed, and RAM checks.
+1. **M1 — SFT:** 6,000 steps on the ChatML assistant-only mix.
+2. **M2 — KD:** token-level distillation from `Qwen/Qwen2.5-0.5B-Instruct`, KL weight 0.5, temperature 2.0.
+3. **M3 — DPO + GRPO:** 1,000 experimental DPO steps with the KD checkpoint as the frozen reference (pairs scored offline with the Skywork reward model), then verifiable GRPO on math/reasoning prompts.
+4. Validate every resume and Drive save from a fresh runtime.
+5. Run the fixed BPB, behavioral, safety, speed, and RAM checks.
+
+Phase A pretraining is complete at 45,777 steps / 3B tokens (435.3M total / 293.7M active). The `-final` pretrain checkpoint is kept as the seed for the 1.55B Flash expansion; that larger build starts after M3 and is not part of the M1–M3 Preview release.
 
 The instruct build ships only after those stages. Preview publication also requires the plan's engineering checks: router health, safety, checkpoint resume, Drive sync, and a documented BPB/behavioral baseline.
 
@@ -404,6 +405,7 @@ Dizel/
 │   ├── sft_v16.py               # v1.6 ChatML SFT
 │   ├── distill_v16.py           # v1.6 token-level KD
 │   ├── dpo_v16.py               # v1.6 experimental DPO
+│   ├── grpo_v16.py              # v1.6 verifiable GRPO (rule-based reward)
 │   ├── posttrain_common_v16.py  # resumable batch stream, optimizer, AMP
 │   ├── posttrain_checkpoint_v16.py
 │   ├── posttrain_data_v16.py    # ChatML formatting and datasets
@@ -597,16 +599,22 @@ python training/pretrain_v16.py \
 
 That is 65,536 tokens per optimizer step: `2 × 16 × 2,048`. The run is 45,777 steps, 3B tokens, bf16, with gradient checkpointing.
 
+**Split the step for the GPU you have.** The 65,536-token budget is fixed by the LR schedule, but the `batch_size × grad_accum` split is not: it decides how many micro-batches — and how many Python kernel launches and device syncs — one optimizer step costs. On an A100 40 GB use `--batch_size 16 --grad_accum 2` (or `8 × 4` if you want more headroom). `--batch_size 1 --grad_accum 32` is the 16 GB fallback; it issues 8–16× more micro-steps per update and leaves a large GPU waiting on the CPU between them. Every split consumes the same 32 windows per step, so the token stream and LR schedule are unchanged.
+
+**The LM head is the memory wall.** The Qwen vocabulary is 151,936 tokens, so logits for one micro-batch cost `B × 2,048 × 151,936 × 2 bytes`: ~1.2 GB at batch 1, ~10 GB at batch 8. Cross-entropy then allocates a gradient of the same size and a `log_softmax` copy, which is why `--batch_size 16` runs out of memory on a 40 GB card even though the model itself only uses ~9 GB. The trainer therefore computes the head and cross-entropy in token chunks (`--loss_chunk_tokens`, default 4,096), recomputing each chunk's head output during backward instead of keeping the whole batch of logits. Peak head memory is one chunk, and the loss is numerically identical to the unchunked path (verified to ~5e-7 on loss and gradients). Set `--loss_chunk_tokens 0` to restore the single-shot head; raise it to 8,192 to trade memory for fewer recomputes. Chunking does not change the reported loss contract, so resume is unaffected.
+
+**A100 / FlashAttention.** v1.6 defaults to `--amp_dtype bfloat16` and `--attn_implementation flash`. On an Ampere+ GPU whose PyTorch wheel includes the flash kernels, attention runs through FlashAttention-2, and grouped K/V heads are passed directly via SDPA `enable_gqa` instead of being materialised. The startup line probes the kernel and reports the result, for example `Attn : flash (SDPA; flash available (bf16, fp16) on sm80; native-GQA)`. The probe runs one real flash call rather than trusting `torch.backends.cuda.is_flash_attention_available()`, which describes how the wheel was built and is wrong in both directions. On a T4, or on a PyTorch build without the flash kernels, the model logs a one-time warning naming the reason and falls back to the default SDPA kernel. Pass `--attn_implementation auto` to avoid the forced-flash warning, or `--attn_implementation math` for the reference kernel.
+
 Resume:
 
 ```bash
 python training/pretrain_v16.py \
   --tokenized_data_dir data/v16 \
   --resume checkpoints/dizel-1.6-preview-m1-best.pt \
-  --batch_size 1 --grad_accum 32
+  --batch_size 16 --grad_accum 2
 ```
 
-The explicit path must exist. If it does not, the trainer raises `FileNotFoundError` instead of silently starting a fresh run. Resume restores the model, optimizer, scaler, RNG state, dataset position, and scheduler phase. `batch_size=1` with `grad_accum=32` keeps the same 65,536-token step when VRAM is tight.
+The explicit path must exist. If it does not, the trainer raises `FileNotFoundError` instead of silently starting a fresh run. Resume restores the model, optimizer, scaler, RNG state, dataset position, and scheduler phase. The batch split is not part of the checkpoint's architecture metadata, so changing it on resume keeps the same token position and schedule.
 
 #### 3. Build the post-training mixes
 
@@ -639,12 +647,16 @@ Current artifacts:
 
 ```bash
 python training/sft_v16.py \
-  --base_checkpoint checkpoints/dizel-1.6-preview-m1-best.pt \
+  --base_checkpoint checkpoints/dizel-1.6-preview-m1-final.pt \
   --data data/v16/posttrain/sft.jsonl \
-  --max_steps 3000
+  --batch_size 16 --grad_accum 1 --loss_chunk_tokens 4096
 ```
 
-ChatML, assistant-only loss, max length 1,024, batch 2, lr 2e-5, cosine decay to 2e-6.
+ChatML, assistant-only loss, max length ceiling 2,048, batch 16 × 1, lr 1.5e-5, cosine decay to 1.5e-6, 200 warmup steps. The mix was built with a 1,024-token cap (longest record is 1,021 tokens), so collation pads each micro-batch only to its longest sequence, not to `max_length`; `max_length` is a ceiling, not a fixed cost. 6,000 steps × 16 records is 96k records — about 1.19 epochs over the 80,458-record training split.
+
+**A100 utilization.** The 151k-vocabulary head is the reason SFT used to run at batch 1: full logits for 16 × 2,048 tokens are ~20 GB in fp32, and backward needs a gradient of the same size. `--loss_chunk_tokens` runs the head and cross-entropy in token chunks and recomputes each chunk in backward, the same path the pretrainer used to reach ~27k tok/s. Gradient checkpointing stays on. `--batch_size 32 --grad_accum 1` is the next step up if the first run stays under ~30 GB, and `--loss_chunk_tokens 0` restores the single-shot head for comparison. `tok/s` is computed from real (unpadded) tokens in the window, so it reflects the data's ~235-token average rather than the 2,048 ceiling; compare it across runs, not against the pretrainer's packed-sequence number.
+
+Post-training builds its model from the **checkpoint's own `model_cfg`**, not from `configs/v16_flash.py`. One bundle therefore post-trains the 435M Preview and any later expanded checkpoint without a config swap; a genuinely mismatched checkpoint is still rejected by the loader. `configs/v16_flash.py` describes the 1.55B expansion target and is used by pretraining and `scripts/expand_v16_checkpoint.py`.
 
 #### 5. Token-level KD
 
@@ -652,10 +664,10 @@ ChatML, assistant-only loss, max length 1,024, batch 2, lr 2e-5, cosine decay to
 python training/distill_v16.py \
   --base_checkpoint checkpoints/dizel-1.6-preview-m1-sft/dizel-1.6-preview-m1-sft-final.pt \
   --data data/v16/posttrain/distill.jsonl \
-  --max_steps 2000
+  --batch_size 2 --grad_accum 8
 ```
 
-The teacher is `Qwen/Qwen2.5-0.5B-Instruct`, KL weight 0.5, temperature 2.0, batch 1, lr 1e-5. Unlike v1.5, v1.6 shares Qwen's vocabulary, so the teacher and student logits align directly and the student stays a plain, checkpoint-compatible model. No LoRA is used.
+The teacher is `Qwen/Qwen2.5-7B-Instruct`, KL weight 0.5, temperature 2.0, max length 2,048, batch 2 × 8, lr 1e-5, 8-bit AdamW. The default 5,000 steps × 16 records is ~80k records, just under two epochs over the 40,730-record training split. The 7B teacher (bf16, ~14 GB) plus the 435M student fits a 40 GB A100; `--batch_size 4` fits only with the 8-bit optimizer and little headroom, so 2 is the safe default. KD keeps full student logits for the KL term (no chunked head), which is why its micro-batch is smaller than SFT's. The teacher's padded logits are sliced to the student's 151,936 rows, so teacher and student align directly. Unlike v1.5, no LoRA is used and the student stays a plain, checkpoint-compatible model.
 
 #### 6. Optional DPO
 
@@ -663,10 +675,10 @@ The teacher is `Qwen/Qwen2.5-0.5B-Instruct`, KL weight 0.5, temperature 2.0, bat
 python training/dpo_v16.py \
   --base_checkpoint checkpoints/dizel-1.6-preview-m1-distill/dizel-1.6-preview-m1-distill-final.pt \
   --data data/v16/posttrain/dpo.jsonl \
-  --max_steps 1000
+  --batch_size 2 --grad_accum 8
 ```
 
-DPO is experimental. Beta 0.5, label smoothing 0.05, max length 1,536, max prompt 768, lr 5e-6. The reference checkpoint defaults to the base checkpoint, so this run freezes the KD result.
+DPO is experimental. Beta 0.5 (untuned), label smoothing 0.05, max length 2,048, max prompt 1,024, batch 2 × 8, lr 5e-6, 1,500 steps. DPO needs full fp32 logits for the policy and the frozen reference (four sequences per micro-batch at `batch_size 2` is ~20 GB with the optimizer), so it cannot take SFT-sized micro-batches. The reference checkpoint defaults to the base checkpoint, so this run freezes the KD result. `-best.pt` is selected by validation **preference accuracy** (does the policy rank chosen above rejected), while `beat_reference` reports how often it improves on the frozen reference margin. On the unfiltered validation split those two differ, and both are printed rather than collapsed into one "accuracy" number. Router aux/z losses stay in the DPO objective, and every checkpoint records its data, validation-data, and reference SHA-256; a resume that changes any of them is rejected.
 
 **Reward model.** DPO's loss uses only the policy and frozen-reference log-probabilities; it does not load an external reward model. The v1.6 DPO phase uses [`Skywork/Skywork-Reward-V2-Qwen3-1.7B`](https://huggingface.co/Skywork/Skywork-Reward-V2-Qwen3-1.7B) offline to check the preference direction, filter noisy training pairs, and keep an unfiltered held-out set. The model is Apache-2.0, Qwen3-1.7B based, and exposes a scalar Bradley-Terry reward (`num_labels=1`).
 
@@ -694,9 +706,44 @@ The report records RM agreement, margin percentiles, per-source drops, and SHA-2
 
 Do not describe DPO as "trained with the Skywork reward model": the RM is an offline data-quality and evaluation tool, not part of the DPO objective.
 
+#### 7. GRPO (M3)
+
+GRPO trains on verifiable math/reasoning prompts and needs `data/v16/posttrain/grpo.jsonl`, which the current post-training build does not include yet. Generating it re-runs the mix pass from the filtered sources:
+
+```bash
+python pipelines/prepare_v16_posttrain.py --stage all
+python scripts/validate_v16_posttrain.py
+```
+
+Validate before training: the manifest hashes cover the SFT/KD/DPO mixtures that are already built. Then:
+
+```bash
+python training/grpo_v16.py \
+  --base_checkpoint checkpoints/dizel-1.6-preview-m1-dpo/dizel-1.6-preview-m1-dpo-best.pt \
+  --data data/v16/posttrain/grpo.jsonl \
+  --batch_size 2 --grad_accum 2
+```
+
+Defaults: group size 4, clip 0.2, KL 0.02 against the frozen reference, rollout temperature 0.8, up to 768 new tokens, lr 2e-6, 1,000 steps. Two prompts × four rollouts per micro-batch and two accumulation steps keep the 16-rollout step budget while halving the number of generation launches. The reward is rule-based (`\boxed{}` / exact match); no reward model is loaded.
+
+#### Running M1–M3 on a 16 GB T4
+
+A T4 has no native bf16 or flash kernel. `make_amp_context` already downgrades to fp16 with a `GradScaler`, and attention falls back to SDPA, so no flag is needed. The 435M model's fp32 AdamW state is ~7 GB, which leaves room for small micro-batches but not for the 7B teacher or the 1.7B reward model. `distill_v16.py` estimates the teacher's footprint from its config before loading and refuses a run that cannot fit, so the 7B teacher on a T4 fails in seconds with the recipe below instead of being killed by the host during the download.
+
+Keep the **records per optimizer step** identical to the A100 recipes so the step counts and optimizer trajectory still match; only the micro-batch shape changes:
+
+| phase | T4 overrides |
+| ----- | ------------ |
+| SFT   | `--batch_size 2 --grad_accum 8 --loss_chunk_tokens 2048` |
+| KD    | `--batch_size 1 --grad_accum 16 --teacher_model Qwen/Qwen2.5-0.5B-Instruct --optim adamw --max_steps 2550` |
+| DPO   | `--batch_size 1 --grad_accum 16 --max_length 1536 --max_prompt_length 768 --max_steps 1000` |
+| GRPO  | `--batch_size 1 --grad_accum 4 --max_length 1024 --max_prompt_length 512 --max_new_tokens 384` |
+
+Add `--eval_interval 500 --eval_iters 100 --save_interval 1000` on T4; the A100 defaults (500 eval batches every 250 steps) spend more time evaluating than training on a T4. The 0.5B teacher costs quality versus the 7B one but is the only teacher that fits alongside the student; 2,550 KD steps is one epoch. `batch_size`, `grad_accum`, and `max_length` are part of the resume signature, so keep the same flags when you resume a T4 run — and note that a run started on T4 cannot be resumed on A100 (or vice versa) without a signature mismatch.
+
 ### Resume rules
 
-All three v1.6 post-training scripts and the pretrainer follow the same contract:
+All four v1.6 post-training scripts and the pretrainer follow the same contract:
 
 - `--resume <path>` restores model weights, optimizer state, AMP scaler, RNG state, and the resumable batch position.
 - A missing explicit `--resume` path raises `FileNotFoundError`. The trainer never treats a typo as "start over".
@@ -708,7 +755,9 @@ All three v1.6 post-training scripts and the pretrainer follow the same contract
 - Run training from `/content`, **not** from the mounted Drive folder. Drive I/O is too slow and too flaky for tokenized shard reads.
 - Upload only the packed corpus and training-only code to the runtime.
 - Keep exactly **one active training runtime** writing to a shared checkpoint folder. Two writers will overwrite each other's `last`/`best` state.
-- Save locally first, then sync to Drive. Verify the Drive copy before deleting the runtime.
+- Save locally first, then sync to Drive. `--drive_checkpoint_dir` copies on a background thread: `checkpoint saved ->` means the local file is complete, `drive sync ->` means the Drive copy is complete. Training never waits for Drive, a failed copy is reported without stopping the run, and any copy still queued when training ends is finished before the process exits.
+- An upload that is cut off leaves `<name>.pt.tmp` beside the previous good checkpoint; the `.pt` is only replaced after the whole file has landed.
+- `<checkpoint>.json` is convenience metadata: `--resume` reads the `.pt` and never the sidecar. `python scripts/rebuild_sidecar.py <checkpoint>.pt` regenerates it from the weights.
 - Use `.env` `HF_TOKEN`; never print it, log it, or commit it.
 
 ### Release policy
@@ -745,15 +794,44 @@ python scripts/test_model_lifecycle.py
 python scripts/test_inference_backend.py
 ```
 
-The 15-case core suite is the one the app itself displays as a scorecard:
+Before calling a v1.6 MoE checkpoint finished, run the router-health gate on its validation split:
+
+```bash
+python scripts/check_router_health.py \
+  --checkpoint checkpoints/dizel-1.6-preview-m1-sft/dizel-1.6-preview-m1-sft-final.pt \
+  --val_data data/v16/posttrain/sft_val.jsonl \
+  --tokenizer_model tokenizer/qwen2.5 --local_files_only
+```
+
+It counts top-1 routing on real tokens only (never padded slots) and exits non-zero if any layer/expert falls below 5%. During training the same numbers are appended to `{run_name}-router.csv` every `--router_log_interval` steps.
+
+The 161-case core suite is the one the app itself displays as a scorecard:
 
 ```bash
 python scripts/run_scorecard.py checkpoints/Dizel-1.5-Distill.gguf --device cuda
 ```
 
-Its cases live in `evaluation/benchmarks/core_benchmarks.json`, and results are stored
-under `data/scorecards/` keyed by a fingerprint of the checkpoint file. The suite is
-deliberately small: [RFC-0008](plans/RFC/RFC-0008-evaluation-and-release-gates.md)
+The same runner scores the mode suites the Evaluation tab offers. Each mode
+runs only the cases tagged for it (`metadata.mode`) under that mode's own
+profile — its system clause, sampling and reply budget — so a "planning" card
+measures planning rather than the neutral prompt:
+
+```bash
+python scripts/run_scorecard.py checkpoints/Dizel-1.5-Distill.gguf --mode planning
+```
+
+Its cases live in `evaluation/benchmarks/`: 83 curated cases plus 78 pinned test
+rows from public datasets (MMLU, ARC-Easy, GSM8K, HumanEval and bAbI story recall,
+with the exact dataset/config/split/row recorded in each case's `metadata.source`).
+Multiple-choice cases are scored on the announced letter (`"B. 4"`, not a bare
+substring) and GSM8K cases on the final number. Results are stored under
+`data/scorecards/` keyed by a fingerprint of the checkpoint file. Every case runs
+under a pinned protocol (`suite_version` 4): a neutral system turn, temperature
+0.2 with no top-k/top-p/repetition shaping, a 256-token ceiling, and no chat
+history. The CLI and the in-app job use the same values, so two cards from the
+same suite version can be compared; cards from earlier versions cannot. Each
+stored case keeps the model's actual output for inspection. The suite is
+deliberately small — [RFC-0008](plans/RFC/RFC-0008-evaluation-and-release-gates.md)
 forbids using it as a release gate. Use the BPB holdout above for that.
 
 ---

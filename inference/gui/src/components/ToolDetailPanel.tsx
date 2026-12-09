@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import hljs from "highlight.js/lib/common";
 
 import type { ToolCall } from "../types";
-import { kindOf } from "./AttachmentPreview";
+import { kindOf } from "./attachmentMeta";
 import { Icon } from "./Icon";
 
 function openUrl(url: string): void {

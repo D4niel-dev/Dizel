@@ -43,6 +43,22 @@ _PHASE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Optional detail suffix for the picker: training phase, milestone and the
+# checkpoint-selection marker. Only Dizel files carry these; other families
+# keep their upstream naming convention.
+_TRAINING_PHASES = {
+    "pretrain": "Pretrain",
+    "sft": "SFT",
+    "dpo": "DPO",
+    "kd": "KD",
+}
+_CKPT_MARKERS = {
+    "best": "Best",
+    "last": "Last",
+    "final": "Final",
+    "latest": "Latest",
+}
+
 # Ordered the way a reader expects them: family before size before stage.
 _FAMILIES = {
     "flash": "Flash",
@@ -184,17 +200,42 @@ def _generic_display(tokens: list[str]) -> str:
     return " ".join(_title(token) for token in tokens)
 
 
-def model_display_name(filename: str) -> str:
+def _dizel_detail(tokens: list[str]) -> str:
+    """SFT / KD / M1 / Best — appended only when the reader opts in."""
+    phases: list[str] = []
+    milestones: list[str] = []
+    markers: list[str] = []
+    for token in tokens:
+        lower = token.lower()
+        if lower in _TRAINING_PHASES and lower not in phases:
+            phases.append(_TRAINING_PHASES[lower])
+        elif lower in _FAMILIES:
+            # "Distill" is already in the base name as a family; saying it
+            # again in the suffix would be noise.
+            continue
+        elif _MILESTONE_RE.match(lower):
+            milestones.append(lower.upper())
+        elif lower in _CKPT_MARKERS and lower not in markers:
+            markers.append(_CKPT_MARKERS[lower])
+    return " · ".join(phases + milestones + markers)
+
+
+def model_display_name(filename: str, detailed: bool = False) -> str:
     """Return the label the UI should show for a checkpoint file.
 
     ``dizel-1.6-flash-preview-m1.pt`` -> ``Dizel 1.6 Flash Preview``
-    ``dizel-v15-distill-best.pt``     -> ``Dizel 1.5 Distill``
+    ``dizel-1.6-flash-preview-m1-best.pt`` (detailed)
+        -> ``Dizel 1.6 Flash Preview (M1 · Best)``
     ``Qwen2.5-7B-Instruct.gguf``      -> ``Qwen2.5 7B Instruct``
     """
     stem = _stem(filename)
     tokens = _tokens(stem)
     if not tokens:
         return "Model"
-    if tokens[0].lower() == "dizel":
-        return _dizel_display(tokens[1:])
-    return _generic_display(tokens)
+    if tokens[0].lower() != "dizel":
+        return _generic_display(tokens)
+    base = _dizel_display(tokens[1:])
+    if not detailed:
+        return base
+    detail = _dizel_detail(tokens[1:])
+    return f"{base} ({detail})" if detail else base

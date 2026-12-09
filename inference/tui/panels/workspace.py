@@ -10,8 +10,10 @@ from rich.markup import escape
 from inference.tui.rendering.assistant_message import AssistantMessage
 from inference.tui.rendering.message_block import MessageBlock, message_style
 from inference.tui.rendering.tool_block import ToolLine
+from inference.tui.rendering.subagent_block import SubagentLine
 from inference.tui.rendering.status_block import StatusBlock
 from inference.tui.bridge.chat_bridge import ChatBridge
+from inference.tui.bridge.subagent_bridge import SubagentBridge
 from inference.tui.bridge.tool_bridge import ToolBridge
 from inference.tui.panels.context_panel import ContextPanel
 from inference.tui.rendering.empty_state import EmptyStateBlock, StarterShelf
@@ -33,6 +35,7 @@ class WorkspacePanel(VerticalScroll):
         self._context_rail_visible = False
         self._tool_rows: dict[int, ToolLine] = {}
         self._tool_results: dict[int, tuple[str, str, dict]] = {}
+        self._subagent_rows: dict[str, SubagentLine] = {}
         # Every turn that landed, in order, with the widget that owns it. The
         # transcript is the only place a long reply can hide, so /find needs a
         # map from text back to a row it can scroll to.
@@ -227,6 +230,79 @@ class WorkspacePanel(VerticalScroll):
         message.stream.finish()
         message.finalize(text, record_metrics=False)
         self._follow()
+
+
+    def add_debug_subagents(self, action: str = "demo") -> None:
+        """Mount child-run rows in every state for a visual fixture."""
+        self.clear_debug_subagents()
+        self._remove_empty_state()
+        states = {
+            "running": {
+                "title": "Trace the redirect",
+                "goal": "Follow the login redirect through the router and report the first mismatch.",
+                "status": "running",
+                "detail": "Reading src/router/auth.ts",
+                "tool_count": 2,
+            },
+            "waiting": {
+                "title": "Draft the migration",
+                "goal": "Write the additive migration and call out anything destructive.",
+                "status": "waiting",
+                "detail": "Waiting for command approval: npm run migrate",
+                "tool_count": 1,
+            },
+            "done": {
+                "title": "Audit the tool loop",
+                "goal": "Check that a finished command is not reported as a failure.",
+                "status": "done",
+                "result": (
+                    "Checked the tool outcome mapping and the parent loop.\n\n"
+                    "- A zero-exit command is classified as done.\n"
+                    "- Approval denial still reports a refusal.\n"
+                    "- No files were changed."
+                ),
+                "tool_count": 4,
+            },
+            "failed": {
+                "title": "Find the flaky test",
+                "goal": "Isolate the test that fails only in the full suite.",
+                "status": "failed",
+                "error": "Stopped after the fixture deliberately raised a failure.",
+                "tool_count": 1,
+            },
+        }
+        selected = [action] if action in states else list(states)
+        for index, name in enumerate(selected):
+            spec = dict(states[name])
+            row = SubagentLine(
+                f"debug-sub-{name}-{index}",
+                str(spec["title"]),
+                str(spec["goal"]),
+                str(spec["status"]),
+                detail=str(spec.get("detail") or ""),
+                tool_count=int(spec.get("tool_count") or 0),
+            )
+            if spec["status"] in ("done", "failed"):
+                row.finish(
+                    str(spec["status"]),
+                    result=str(spec.get("result") or ""),
+                    error=str(spec.get("error") or ""),
+                    tool_count=int(spec.get("tool_count") or 0),
+                    elapsed_ms=12400,
+                )
+            self._subagent_rows[row.child_id] = row
+            self.mount(row)
+        self._follow()
+
+    def clear_debug_subagents(self) -> None:
+        for child_id, row in list(self._subagent_rows.items()):
+            if not child_id.startswith("debug-sub-"):
+                continue
+            try:
+                row.remove()
+            except Exception:
+                pass
+            self._subagent_rows.pop(child_id, None)
 
     def add_debug_tools(self) -> None:
         """Mount finished tool rows with representative details for inspection."""
@@ -423,12 +499,51 @@ class WorkspacePanel(VerticalScroll):
             row.finish("FAILED", event.error_msg, event.details)
         self._follow_if_pinned()
 
+
+    @on(SubagentBridge.Started)
+    def on_subagent_started(self, event: SubagentBridge.Started) -> None:
+        self._remove_empty_state()
+        row = self._subagent_rows.get(event.child_id)
+        if row is None or not row.is_mounted:
+            row = SubagentLine(event.child_id, event.title, event.goal)
+            self._subagent_rows[event.child_id] = row
+            self.mount(row)
+        self._follow_if_pinned()
+
+    @on(SubagentBridge.Updated)
+    def on_subagent_updated(self, event: SubagentBridge.Updated) -> None:
+        row = self._subagent_rows.get(event.child_id)
+        if row is None or not row.is_mounted:
+            return
+        row.update_state(
+            status=event.status,
+            detail=event.detail,
+            tool_count=event.tool_count,
+        )
+        self._follow_if_pinned()
+
+    @on(SubagentBridge.Finished)
+    def on_subagent_finished(self, event: SubagentBridge.Finished) -> None:
+        row = self._subagent_rows.get(event.child_id)
+        if row is None or not row.is_mounted:
+            return
+        row.finish(
+            event.status,
+            result=event.result,
+            error=event.error,
+            detail=event.detail,
+            tool_count=event.tool_count,
+            elapsed_ms=event.elapsed_ms,
+        )
+        self._follow_if_pinned()
+
     def clear_workspace(self, show_empty: bool = True) -> None:
         for child in list(self.children):
             child.remove()
         self.current_message = None
         self._tool_rows.clear()
         self._tool_results.clear()
+        self._subagent_rows.clear()
         self._turns.clear()
         self._find_query = ""
         self._find_hits = []

@@ -15,10 +15,14 @@ Backward-compatible: accepts both ModelConfig (v1.2) and ModelConfigV15 (v1.5)
 at init time. Detects GQA via hasattr(cfg, 'kv_heads').
 """
 
+import inspect
 import math
+import warnings
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 from typing import Optional
 
 import sys, os
@@ -36,6 +40,119 @@ else:
     _SAFE_GLOBALS.append(ModelConfigV16Flash)
 
 torch.serialization.add_safe_globals(_SAFE_GLOBALS)
+
+# SDPA feature detection.  ``enable_gqa`` landed in PyTorch 2.5 and lets the
+# flash/efficient kernels consume GQA heads directly instead of materialising
+# a repeated K/V tensor.
+def _sdpa_supports_gqa() -> bool:
+    # ``inspect.signature`` fails on some built-in torch wheels, so prefer the
+    # version gate (enable_gqa landed in PyTorch 2.5) and use the signature
+    # only as a secondary check.
+    try:
+        parts = torch.__version__.split("+")[0].split(".")
+        if (int(parts[0]), int(parts[1])) >= (2, 5):
+            return True
+    except (ValueError, IndexError):
+        pass
+    try:
+        params = inspect.signature(F.scaled_dot_product_attention).parameters
+        return "enable_gqa" in params
+    except (TypeError, ValueError):
+        return False
+
+
+_SDPA_SUPPORTS_GQA = _sdpa_supports_gqa()
+
+try:
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+except ImportError:  # pragma: no cover - older PyTorch
+    SDPBackend = None
+    sdpa_kernel = None
+
+# ``torch.backends.cuda.is_flash_attention_available()`` reports how the wheel
+# was built, not whether the kernel runs on this GPU.  Wheels exist that answer
+# False on an A100 where flash works, and others that answer True and then fail
+# at runtime.  Run one tiny flash call per (device, dtype) and cache the answer.
+_FLASH_PROBE: dict = {}
+
+
+def _flash_probe(device: torch.device, dtype: torch.dtype) -> bool:
+    if sdpa_kernel is None or dtype not in (torch.float16, torch.bfloat16):
+        return False
+    try:
+        index = device.index
+        if index is None:
+            index = torch.cuda.current_device()
+        device = torch.device("cuda", index)
+    except (RuntimeError, AssertionError):
+        return False
+    key = (int(index), dtype)
+    cached = _FLASH_PROBE.get(key)
+    if cached is not None:
+        return cached
+    ok = False
+    try:
+        if torch.cuda.get_device_capability(index)[0] >= 8:
+            probe = torch.zeros(1, 4, 64, 32, device=device, dtype=dtype)
+            with warnings.catch_warnings():
+                # A failed backend selection warns several times before it
+                # raises; the exception is the signal we care about.
+                warnings.simplefilter("ignore")
+                with torch.no_grad(), sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+                    F.scaled_dot_product_attention(
+                        probe, probe, probe, is_causal=True
+                    )
+            ok = True
+    except Exception:
+        ok = False
+    _FLASH_PROBE[key] = ok
+    return ok
+
+
+def _flash_attention_available(tensor: torch.Tensor) -> bool:
+    """True when the flash SDPA kernel can consume this tensor."""
+    if not tensor.is_cuda:
+        return False
+    return _flash_probe(tensor.device, tensor.dtype)
+
+
+def _flash_blocker(tensor: torch.Tensor) -> str:
+    """Why flash cannot be used for this tensor ('' if it can)."""
+    if not tensor.is_cuda:
+        return "the model is not on CUDA"
+    if tensor.dtype not in (torch.float16, torch.bfloat16):
+        name = str(tensor.dtype).replace("torch.", "")
+        return f"activations are {name}, not fp16/bf16 (turn autocast on)"
+    try:
+        major, minor = torch.cuda.get_device_capability(tensor.device.index)
+    except Exception:
+        return "the CUDA device capability is unknown"
+    if major < 8:
+        return f"flash needs an Ampere+ GPU and this is sm{major}{minor}"
+    return "this PyTorch wheel has no working flash kernel for this GPU/dtype"
+
+
+def describe_attention(cfg, device) -> str:
+    """Human-readable attention-kernel summary for training startup logs."""
+    impl = str(getattr(cfg, "attn_implementation", "auto")).lower()
+    if device.type != "cuda":
+        return f"{impl} (SDPA; CPU uses the math backend)"
+    try:
+        major, minor = torch.cuda.get_device_capability(device.index)
+    except Exception:
+        return f"{impl} (SDPA; unknown CUDA capability)"
+    gqa = "native-GQA" if _SDPA_SUPPORTS_GQA else "repeated-KV"
+    if impl == "math":
+        return f"math (SDPA math backend on sm{major}{minor}; {gqa})"
+    if sdpa_kernel is None:
+        return f"{impl} (SDPA; this PyTorch has no backend selector)"
+    dtypes = [
+        name
+        for name, dtype in (("bf16", torch.bfloat16), ("fp16", torch.float16))
+        if _flash_probe(device, dtype)
+    ]
+    flash = f"available ({', '.join(dtypes)})" if dtypes else "unavailable"
+    return f"{impl} (SDPA; flash {flash} on sm{major}{minor}; {gqa})"
 
 
 # ---------------------------------------------------------------------------
@@ -64,7 +181,14 @@ class GQAAttention(nn.Module):
     """
     Grouped Query Attention with RoPE.
     Falls back to MHA when kv_heads == n_heads.
+
+    Uses PyTorch's scaled_dot_product_attention.  On Ampere+ GPUs in
+    fp16/bf16 this dispatches to FlashAttention automatically; set
+    ``cfg.attn_implementation = "flash"`` to require it.  ``enable_gqa``
+    keeps K/V at ``kv_heads`` so flash does not read a repeated tensor.
     """
+
+    _flash_warned = False
 
     def __init__(self, cfg):
         super().__init__()
@@ -80,6 +204,14 @@ class GQAAttention(nn.Module):
         self.kv_heads = kv_heads
         self.head_dim = head_dim
         self.n_groups = n_heads // kv_heads if kv_heads > 0 else 1
+        self.attn_implementation = str(
+            getattr(cfg, "attn_implementation", "auto")
+        ).lower()
+        if self.attn_implementation not in ("auto", "flash", "math"):
+            raise ValueError(
+                "attn_implementation must be 'auto', 'flash', or 'math', "
+                f"got {self.attn_implementation!r}"
+            )
 
         self.q_proj = nn.Linear(d_model, n_heads * head_dim, bias=bias)
         self.k_proj = nn.Linear(d_model, kv_heads * head_dim, bias=bias)
@@ -104,16 +236,59 @@ class GQAAttention(nn.Module):
 
         q, k = self.rope(q, k, seq_len=T)
 
-        if self.kv_heads != self.n_heads:
+        # FlashAttention-2 can read grouped K/V heads directly.  Keep the
+        # explicit repeat only for backends/PyTorch versions without it.
+        use_gqa = (
+            self.kv_heads != self.n_heads
+            and _SDPA_SUPPORTS_GQA
+            and q.is_cuda
+            and q.dtype in (torch.float16, torch.bfloat16)
+            and self.attn_implementation != "math"
+        )
+        if self.kv_heads != self.n_heads and not use_gqa:
             k = k.repeat_interleave(self.n_groups, dim=1)
             v = v.repeat_interleave(self.n_groups, dim=1)
 
-        y = F.scaled_dot_product_attention(
-            q, k, v,
-            attn_mask=None,
-            dropout_p=self.attn_drop.p if self.training else 0.0,
-            is_causal=True,
-        )
+        sdpa_kwargs = {
+            "attn_mask": None,
+            "dropout_p": self.attn_drop.p if self.training else 0.0,
+            "is_causal": True,
+        }
+        if use_gqa:
+            sdpa_kwargs["enable_gqa"] = True
+
+        if self.attn_implementation == "flash" and _flash_attention_available(q):
+            try:
+                with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+                    y = F.scaled_dot_product_attention(q, k, v, **sdpa_kwargs)
+            except RuntimeError:
+                # A wheel can advertise sm80+ yet lack the flash kernels.
+                if not GQAAttention._flash_warned:
+                    print(
+                        "  [model] FlashAttention kernel unavailable at "
+                        "runtime; falling back to default SDPA"
+                    )
+                    GQAAttention._flash_warned = True
+                y = F.scaled_dot_product_attention(q, k, v, **sdpa_kwargs)
+        elif (
+            self.attn_implementation == "math"
+            and sdpa_kernel is not None
+            and q.is_cuda
+        ):
+            with sdpa_kernel(SDPBackend.MATH):
+                y = F.scaled_dot_product_attention(q, k, v, **sdpa_kwargs)
+        else:
+            if (
+                self.attn_implementation == "flash"
+                and q.is_cuda
+                and not GQAAttention._flash_warned
+            ):
+                print(
+                    "  [model] attn_implementation='flash' fell back to "
+                    f"default SDPA: {_flash_blocker(q)}"
+                )
+                GQAAttention._flash_warned = True
+            y = F.scaled_dot_product_attention(q, k, v, **sdpa_kwargs)
 
         y = y.transpose(1, 2).contiguous().view(B, T, C)
         return self.resid_drop(self.o_proj(y))
@@ -127,10 +302,13 @@ class SwiGLUMLP(nn.Module):
     Gated SiLU feed-forward: down(silu(gate(x)) * up(x)).
     """
 
-    def __init__(self, cfg):
+    def __init__(self, cfg, intermediate_size=None):
         super().__init__()
         d_model = cfg.d_model
-        intermediate = getattr(cfg, 'intermediate_size', None) or int(d_model * cfg.ffn_mult)
+        if intermediate_size is not None:
+            intermediate = int(intermediate_size)
+        else:
+            intermediate = getattr(cfg, 'intermediate_size', None) or int(d_model * cfg.ffn_mult)
         bias = cfg.bias
 
         self.gate_proj = nn.Linear(d_model, intermediate, bias=bias)
@@ -194,6 +372,10 @@ class DizelLM(nn.Module):
     input:  idx   (B, T)   — integer token ids
     output: logits (B, T, vocab_size)
              loss  (scalar, optional)  — cross-entropy NLL
+
+    With ``chunked_loss=N`` and targets supplied, the head runs in token
+    chunks and never materialises the full logits tensor, so the first
+    output is ``None``.  Callers that need logits must leave it at 0.
 
     Generation
     ----------
@@ -259,16 +441,92 @@ class DizelLM(nn.Module):
         return loss
 
     # ------------------------------------------------------------------
+    @staticmethod
+    def _chunked_cross_entropy(head, hidden, targets, loss_mask=None, chunk=4096):
+        """Cross-entropy without materialising the full ``(B*T, V)`` logits.
+
+        A 151k-token vocabulary makes the LM head the largest allocation in
+        the step: at 16 x 2,048 tokens the logits tensor is ~10 GB, its
+        gradient another ~10 GB, and ``log_softmax`` a third copy.  Chunking
+        the head over tokens caps each of those at ``chunk x V``.  The
+        per-chunk head output is recomputed during backward instead of being
+        retained, so peak memory is one chunk rather than the whole batch.
+
+        Returns exactly the same loss as ``_cross_entropy``: an unweighted
+        mean over all ``B*T`` positions (``ignore_index`` positions count as
+        zero but still divide), or a ``loss_mask``-weighted sum divided by
+        the mask total.
+        """
+        chunk = int(chunk)
+        _, _, width = hidden.shape
+        flat_hidden = hidden.reshape(-1, width)
+        flat_targets = targets.reshape(-1)
+        flat_mask = None
+        if loss_mask is not None:
+            flat_mask = loss_mask.reshape(-1).float()
+        total_tokens = flat_targets.numel()
+
+        denom = (
+            float(total_tokens)
+            if flat_mask is None
+            else float(flat_mask.sum()) + 1e-8
+        )
+
+        def _segment(h, t, m):
+            per_token = F.cross_entropy(
+                head(h),
+                t,
+                ignore_index=-1,
+                reduction="none",
+            ).float()
+            if m is not None:
+                per_token = per_token * m
+            return per_token.sum()
+
+        total = None
+        for start in range(0, total_tokens, chunk):
+            stop = min(start + chunk, total_tokens)
+            h = flat_hidden[start:stop]
+            t = flat_targets[start:stop]
+            m = None if flat_mask is None else flat_mask[start:stop]
+
+            if stop - start == total_tokens:
+                # One chunk covers the batch: checkpointing would only add a
+                # recompute.  Still no full-batch logits beyond this slice.
+                segment = _segment(h, t, m)
+            else:
+                segment = checkpoint(
+                    _segment, h, t, m, use_reentrant=False
+                )
+            total = segment if total is None else total + segment
+
+        return total / denom
+
+    # ------------------------------------------------------------------
     def forward(
         self,
         idx,
         targets=None,
         loss_mask=None,
         return_aux=False,
+        attention_mask=None,
+        chunked_loss=0,
     ):
         B, T = idx.shape
         assert T <= self.cfg.context_length, \
             f"Input length {T} exceeds context_length {self.cfg.context_length}"
+
+        # Right padding is causally safe for the real-token loss, but router
+        # aux/z losses and utilization diagnostics must ignore pad positions.
+        # ``attention_mask`` is (B, T) with 1 for real tokens.
+        valid_tokens = None
+        if attention_mask is not None:
+            if tuple(attention_mask.shape) != (B, T):
+                raise ValueError(
+                    "attention_mask must have shape "
+                    f"{(B, T)}, got {tuple(attention_mask.shape)}"
+                )
+            valid_tokens = attention_mask.reshape(-1).bool()
 
         blocks = self.transformer["blocks"]
         moe_blocks = []
@@ -295,18 +553,38 @@ class DizelLM(nn.Module):
                 x = block(x)
 
         x = self.transformer["ln_f"](x)
-        logits = self.lm_head(x)
+
+        logits = None
+        ce_loss = None
+        if targets is not None and int(chunked_loss or 0) > 0:
+            # Training-only path: the caller does not need logits, so keep
+            # peak head memory at one token chunk instead of B*T*V.
+            ce_loss = self._chunked_cross_entropy(
+                self.lm_head,
+                x,
+                targets,
+                loss_mask,
+                int(chunked_loss),
+            )
+        else:
+            logits = self.lm_head(x)
+            if targets is not None:
+                ce_loss = self._cross_entropy(logits, targets, loss_mask)
 
         if not return_aux:
-            if targets is None:
-                return logits, None
-            return logits, self._cross_entropy(logits, targets, loss_mask)
-
-        ce_loss = None
-        if targets is not None:
-            ce_loss = self._cross_entropy(logits, targets, loss_mask)
+            return logits, ce_loss
 
         top_k = int(moe_blocks[0].mlp.top_k)
+        if valid_tokens is not None:
+            # Router logits are flattened to (B*T, num_experts).
+            if int(valid_tokens.sum().item()) == 0:
+                raise ValueError(
+                    "attention_mask contains no real tokens; cannot compute "
+                    "router auxiliary losses"
+                )
+            router_logits_list = [
+                rl[valid_tokens] for rl in router_logits_list
+            ]
         aux_loss, z_loss = moe_aux_losses(router_logits_list, top_k)
         layer_stats = [
             router_stats(rl, top_k) for rl in router_logits_list
@@ -319,6 +597,9 @@ class DizelLM(nn.Module):
         top2_counts = torch.stack([s["top2_counts"] for s in layer_stats])
         router_entropy = torch.stack(
             [s["router_entropy"] for s in layer_stats]
+        )
+        topk_mass_mean = torch.stack(
+            [s["topk_mass_mean"] for s in layer_stats]
         )
         num_tokens = int(layer_stats[0]["num_tokens"])
 
@@ -340,10 +621,45 @@ class DizelLM(nn.Module):
             "top1_counts": top1_counts,
             "top2_counts": top2_counts,
             "router_entropy": router_entropy,
+            "topk_mass_mean": topk_mass_mean,
             "num_tokens": num_tokens,
         }
+        sh_gates = [
+            b.mlp._last_shared_gate_mean
+            for b in moe_blocks
+            if b.mlp._last_shared_gate_mean is not None
+        ]
+        if sh_gates:
+            aux["shared_gate_mean"] = torch.stack(sh_gates).mean()
+        sh_ratios = [
+            b.mlp._last_shared_out_ratio
+            for b in moe_blocks
+            if b.mlp._last_shared_out_ratio is not None
+        ]
+        if sh_ratios:
+            aux["shared_out_ratio"] = torch.stack(sh_ratios).mean()
 
         return logits, ce_loss, aux
+
+    # ------------------------------------------------------------------
+    def set_routing_alpha(self, alpha: float) -> float:
+        """Update MoE routing unnormalization factor alpha in [0, 1] across all blocks."""
+        a = min(max(float(alpha), 0.0), 1.0)
+        for block in self.transformer["blocks"]:
+            if isinstance(block.mlp, MoEFFN):
+                block.mlp.set_routing_alpha(a)
+        if hasattr(self.cfg, "routing_unnorm_alpha"):
+            self.cfg.routing_unnorm_alpha = a
+        if hasattr(self.cfg, "norm_topk_prob"):
+            self.cfg.norm_topk_prob = a < 1.0
+        return a
+
+    def get_routing_alpha(self) -> float:
+        """Return effective MoE routing unnormalization alpha in [0, 1]."""
+        for block in self.transformer["blocks"]:
+            if isinstance(block.mlp, MoEFFN):
+                return block.mlp.effective_routing_alpha()
+        return 0.0
 
     # ------------------------------------------------------------------
     def enable_gradient_checkpointing(self):

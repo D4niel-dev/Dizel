@@ -40,21 +40,7 @@ class MemoryService:
             if entry.get("archived"):
                 continue
 
-            data = history_manager.load_session(entry["id"]) or {}
-            messages = data.get("messages", [])
-            if not messages:
-                continue
-
-            last = next(
-                (
-                    m.get("content", "")
-                    for m in reversed(messages)
-                    if m.get("role") == "assistant" and m.get("content", "").strip()
-                ),
-                "",
-            )
-            flat = " ".join(str(last or entry.get("preview", "")).split())
-            snippet = flat[:87].rstrip() + "…" if len(flat) > 90 else flat
+            snippet = entry.get("recent_summary", "")
             if not snippet:
                 continue
 
@@ -62,7 +48,7 @@ class MemoryService:
                 {
                     "id": entry["id"],
                     "title": entry.get("title", "Untitled"),
-                    "summary": snippet,
+                    "summary": entry.get("recent_summary", ""),
                     "created": entry.get("created", ""),
                 }
             )

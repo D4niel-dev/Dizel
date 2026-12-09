@@ -100,17 +100,19 @@ def test_run_core_suite_scores_a_correct_handler(tmp_path):
 
     card = suite.run_core_suite(lambda prompt: cases[prompt], checkpoint="fake.gguf")
 
-    assert card["total"] == 15
-    assert card["passed"] == 15
+    total = len(cases)
+    assert card["total"] == total
+    assert card["passed"] == total
     assert card["pass_rate"] == 1.0
     assert card["suite"] == "core"
-    assert len(card["cases"]) == 15
+    assert len(card["cases"]) == total
 
 
 def test_run_core_suite_scores_a_wrong_handler(tmp_path):
+    total = len(suite.EvalRunner().load_cases())
     card = suite.run_core_suite(lambda prompt: "definitely not the answer")
 
-    assert card["total"] == 15
+    assert card["total"] == total
     assert card["pass_rate"] < 0.5
 
 

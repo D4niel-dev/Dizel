@@ -7,6 +7,7 @@ Abstracts local inference across different model formats (.pt, .gguf, .safetenso
 import os
 import sys
 import threading
+import time as _time
 from abc import ABC, abstractmethod
 from typing import Callable, List, Dict, Optional, Any
 
@@ -389,6 +390,24 @@ class NativeBackend(ModelBackend):
         self._is_v15 = str(fmt).startswith("1.5")
 
         # ── Build model matching the checkpoint format ────────────────
+        # Copying ~2 GB of weights into VRAM is the slowest step, and on Windows
+        # a full GPU silently falls back to shared system memory instead of
+        # failing — which turns a 20 s load into tens of minutes. Log what the
+        # driver actually has so a slow build can be diagnosed from the log.
+        if str(self._device).startswith("cuda"):
+            try:
+                import torch as _torch
+
+                _free, _total = _torch.cuda.mem_get_info()
+                print(
+                    f"[load] VRAM free {_free / 2**30:.2f} GB of "
+                    f"{_total / 2**30:.2f} GB before build",
+                    flush=True,
+                )
+                _torch.cuda.empty_cache()
+            except Exception as _exc:  # a missing probe must never block a load
+                print(f"[load] VRAM probe unavailable: {_exc}", flush=True)
+
         if fmt == "1.1.0":
             # Learned positional embeddings — needs custom forward pass
             on_progress("Building v1.1 legacy model (learned pos_emb)…")
@@ -440,9 +459,23 @@ class NativeBackend(ModelBackend):
                 )
             else:
                 on_progress("Building v1.5 model (RMSNorm + SwiGLU)…")
+            _build_started = _time.perf_counter()
             self._model = DizelLM(model_cfg).to(self._device)
+            print(
+                f"[load] model built on {self._device} in "
+                f"{_time.perf_counter() - _build_started:.2f}s",
+                flush=True,
+            )
             on_progress("Copying checkpoint weights into the model…")
+            _copy_started = _time.perf_counter()
             missing, unexpected = self._model.load_state_dict(cleaned, strict=False)
+            # The checkpoint is memory-mapped, so this step is a disk read plus
+            # a host-to-device copy. Timing it separates "slow GPU" from "slow
+            # disk" without guessing.
+            print(
+                f"[load] weights copied in {_time.perf_counter() - _copy_started:.2f}s",
+                flush=True,
+            )
             on_progress("Weights loaded")
             # A tied lm_head may be omitted by older exports; it shares the
             # token embedding, so that one key is harmless.
@@ -531,8 +564,11 @@ class NativeBackend(ModelBackend):
             self._tokenizer = Tokenizer(model_path=tokenizer_path)
 
         step = ckpt.get("step", "?")
-        vl = ckpt.get("val_loss", float("inf"))
-        on_progress(f"Ready  — step={step}  val_loss={vl:.4f}  params={self._model.num_parameters()/1e6:.2f}M  device={self._device}")
+        vl = ckpt.get("val_loss")
+        vl_str = f"{float(vl):.4f}" if isinstance(vl, (int, float)) else "—"
+        n_params = self._model.num_parameters()
+        params_str = f"{n_params/1e9:.2f}B" if n_params >= 1e9 else f"{n_params/1e6:.2f}M"
+        on_progress(f"Ready  — step={step}  val_loss={vl_str}  params={params_str}  device={self._device}")
 
     def generate(self, messages: List[Dict], system_prompt: str, sampling_params: Dict, max_tokens: int, on_token: Callable[[str], None]) -> str:
         self._stop_requested = False
@@ -777,9 +813,10 @@ class NativeBackend(ModelBackend):
     @property
     def model_info(self) -> dict:
         if not self._model: return {}
+        n_params = self._model.num_parameters()
         return {
             "provider": "Local (.pt)",
-            "params": f"{self._model.num_parameters()/1e6:.2f} M",
+            "params": f"{n_params/1e9:.2f} B" if n_params >= 1e9 else f"{n_params/1e6:.2f} M",
             "device": self._device,
             "d_model": self._model.cfg.d_model,
             "n_layers": self._model.cfg.n_layers,
@@ -987,36 +1024,52 @@ def _gguf_has_chat_template(model_path, meta: Optional[dict] = None) -> bool:
 
 
 def _estimate_gguf_params(meta: dict, arch) -> int:
-    """Estimate total parameter count (M) from GGUF hyper-parameter metadata.
+    """Estimate unique parameter count from GGUF hyper-parameter metadata.
 
-    Dizel v1.5 layout per layer: attn_norm(d) + q/k/v/o projections +
-    ffn_norm(d) + SwiGLU gate/up/down, plus a tied token embedding
-    (vocab*d, counted once) and the final output norm (d).
-
-    q/o are d*d; k/v are (head_dim * kv_heads) * d each, where
-    head_dim = d / head_count.
+    Supports dense layers (v1.5 / qwen2) and sparse MoE layers (4E Preview
+    ``llama`` MoE and 10E Flash ``qwen2moe`` with optional gated shared expert).
     """
+    def _m(key, default=0):
+        if arch:
+            v = meta.get(f"{arch}.{key}")
+            if v is not None:
+                return v
+        return meta.get(key, default)
+
     try:
-        d = int(meta.get(f"{arch}.embedding_length") or meta.get("embedding_length") or 0)
-        L = int(meta.get(f"{arch}.block_count") or meta.get("block_count") or 0)
-        ffn = int(meta.get(f"{arch}.feed_forward_length") or meta.get("feed_forward_length") or 0)
-        n_heads = int(meta.get(f"{arch}.attention.head_count") or meta.get("attention.head_count") or 0)
-        kv_heads = int(meta.get(f"{arch}.attention.head_count_kv") or meta.get("attention.head_count_kv") or 0)
-        vocab = int(meta.get(f"{arch}.vocab_size") or meta.get("vocab_size") or 0)
+        d = int(_m("embedding_length") or 0)
+        L = int(_m("block_count") or 0)
+        ffn = int(_m("feed_forward_length") or 0)
+        n_heads = int(_m("attention.head_count") or 0)
+        kv_heads = int(_m("attention.head_count_kv") or 0)
+        vocab = int(_m("vocab_size") or 0)
+        head_dim = int(_m("rope.dimension_count") or 0)
+        n_experts = int(_m("expert_count") or 0)
+        exp_ffn = int(_m("expert_feed_forward_length") or ffn or 0)
+        sh_ffn = int(_m("expert_shared_feed_forward_length") or 0)
     except (TypeError, ValueError):
         return 0
-    if not (d and L and ffn and n_heads and vocab):
+    if not (d and L and (ffn or exp_ffn) and n_heads and vocab):
         return 0
     kv_heads = kv_heads or n_heads
-    head_dim = max(d // n_heads, 1)
-    kv_dim = head_dim * kv_heads
+    head_dim = head_dim or max(d // n_heads, 1)
+    q_dim = n_heads * head_dim
+    kv_dim = kv_heads * head_dim
+    if n_experts > 0:
+        mlp_params = (
+            n_experts * d                  # router (ffn_gate_inp)
+            + n_experts * 3 * (d * exp_ffn)
+        )
+        if sh_ffn > 0:
+            mlp_params += 3 * (d * sh_ffn) + d  # shared expert + ffn_gate_inp_shexp
+    else:
+        mlp_params = 3 * (d * ffn)
     per_layer = (
         d                       # attn_norm
-        + d * d                 # q_proj
+        + 2 * (d * q_dim)       # q_proj + o_proj
         + 2 * (d * kv_dim)      # k_proj + v_proj
-        + d * d                 # o_proj
         + d                     # ffn_norm
-        + 3 * (d * ffn)         # gate/up/down
+        + mlp_params
     )
     total = vocab * d + L * per_layer + d  # tok_emb (tied w/ lm_head, count once) + output_norm
     return total
@@ -1066,7 +1119,16 @@ def _llm_attr_or_call(obj, name, default=None):
 
 def _strip_chat_control(text: str) -> str:
     """Remove Dizel chat-control tokens from generated output."""
-    for tok in ("<|end|>", "</s>", "<|assistant|>", "<|user|>", "<|system|>"):
+    for tok in (
+        "<|im_end|>",
+        "<|im_start|>",
+        "<|endoftext|>",
+        "<|end|>",
+        "</s>",
+        "<|assistant|>",
+        "<|user|>",
+        "<|system|>",
+    ):
         text = text.replace(tok, "")
     return text.strip()
 
@@ -1092,6 +1154,7 @@ class GGUFBackend(ModelBackend):
         # Its <|end|> is a single trained token that llama.cpp only emits
         # with special=True, so the raw path is built from token ids.
         self._is_v15_gguf = False
+        self._is_chatml_gguf = False
         # v1.5 GGUFs were trained with a system turn in their SFT base. A
         # future checkpoint can override with
         # `dizel.supports_system_prompt = false`.
@@ -1212,11 +1275,25 @@ class GGUFBackend(ModelBackend):
             arch == "qwen2"
             and str(gguf_meta.get("tokenizer.ggml.model") or "") == "llama"
         )
+        has_embedded_template = bool(
+            _gguf_has_chat_template(checkpoint_path, meta=gguf_meta)
+        )
+        chat_tmpl_str = str(
+            gguf_meta.get("tokenizer.chat_template")
+            or gguf_meta.get("tokenizer.ggml.chat_template")
+            or ""
+        )
+        self._is_chatml_gguf = not self._is_v15_gguf and (
+            "<|im_start|>" in chat_tmpl_str
+            or str(gguf_meta.get("tokenizer.ggml.pre") or "") == "qwen2"
+        )
         declared_system = gguf_meta.get("dizel.supports_system_prompt")
         if declared_system is None:
             name = os.path.basename(checkpoint_path).lower()
             is_pretrain = "pretrain" in name and "sft" not in name and "distill" not in name
-            self._supports_system_prompt = self._is_v15_gguf and not is_pretrain
+            self._supports_system_prompt = (
+                (self._is_v15_gguf or has_embedded_template) and not is_pretrain
+            )
         else:
             self._supports_system_prompt = bool(declared_system)
 
@@ -1308,24 +1385,26 @@ class GGUFBackend(ModelBackend):
             self._is_v15_gguf,
         )
 
+        stop_tokens = (
+            ["<|im_end|>", "<|endoftext|>", "<|im_start|>"]
+            if self._is_chatml_gguf
+            else ["<|end|>", "<|user|>", "<|system|>", "<|assistant|>"]
+        )
         sampling = {
             "max_tokens": max_tokens,
             "temperature": sampling_params.get("temperature", 0.8),
             "top_k": sampling_params.get("top_k", 50),
             "top_p": sampling_params.get("top_p", 0.92),
             "repeat_penalty": sampling_params.get("repetition_penalty", 1.15),
-            # v1.5 assistant turns end with <|end|> before </s>. Without these
-            # stops a model that skips EOS continues into a fake next turn,
-            # which the control-token stripper would leak as prompt text.
-            "stop": ["<|end|>", "<|user|>", "<|system|>", "<|assistant|>"],
+            "stop": stop_tokens,
         }
 
         # The embedded v1.5 template renders `<|user|>content` without the
         # space the model was trained with, and llama.cpp splits <|end|>
         # unless it is requested as a special token. v1.5 therefore always
-        # uses the token-id raw path below; newer system-aware checkpoints
-        # keep the template path.
-        use_chat_template = self._has_chat_template and self.supports_system_prompt
+        # uses the token-id raw path below; newer template-bearing GGUFs
+        # (such as v1.6 ChatML) use llama.cpp's chat completion path.
+        use_chat_template = self._has_chat_template
         if use_chat_template:
             # ── Bug 3: template-aware path ────────────────────────────────
             try:
@@ -1494,7 +1573,7 @@ class GGUFBackend(ModelBackend):
         if n_heads:  info["n_heads"] = int(n_heads)
         total = _estimate_gguf_params(meta, arch)
         if total:
-            info["params"] = f"{total/1e6:.2f} M"
+            info["params"] = f"{total/1e9:.2f} B" if total >= 1e9 else f"{total/1e6:.2f} M"
         return info
         
     @property

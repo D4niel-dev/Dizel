@@ -40,6 +40,7 @@ __all__ = [
     "SFTConfigV16Pro",
     "DistillConfigV16Pro",
     "DPOConfigV16Pro",
+    "GRPOConfigV16Pro",
     "DizelV16ProConfig",
     "DIZEL_16_PRO_CONFIG",
     "V16_PRO_CONFIG",
@@ -161,8 +162,9 @@ class PosttrainConfigV16Pro(PosttrainConfigV16Flash):
     min_lr: float = 1e-6
     weight_decay: float = 0.05
     grad_clip: float = 1.0
+    optim: str = "adamw8bit"
 
-    max_length: int = 1024
+    max_length: int = 2048
     val_fraction: float = 0.05
     seed: int = 42
 
@@ -233,6 +235,32 @@ class DPOConfigV16Pro(PosttrainConfigV16Pro):
 
 
 @dataclass
+class GRPOConfigV16Pro(PosttrainConfigV16Pro):
+    """Verifiable math/reasoning GRPO for the Pro tier."""
+
+    data_path: str = "data/v16/posttrain/grpo.jsonl"
+    val_data_path: str = ""
+    output_dir: str = "checkpoints/dizel-1.6-pro-grpo"
+    run_name: str = "dizel-1.6-pro-grpo"
+    reference_checkpoint: str = ""
+    batch_size: int = 1
+    grad_accum: int = 4
+    group_size: int = 4
+    max_steps: int = 1000
+    warmup_steps: int = 50
+    lr: float = 1e-6
+    min_lr: float = 1e-7
+    max_length: int = 2048
+    max_prompt_length: int = 1024
+    max_new_tokens: int = 768
+    rollout_temperature: float = 0.8
+    rollout_top_p: float = 0.95
+    clip_eps: float = 0.2
+    kl_coef: float = 0.02
+    format_bonus: float = 0.1
+
+
+@dataclass
 class DizelV16ProConfig:
     """Complete Dizel 1.6 Pro configuration + planned release identity."""
 
@@ -248,6 +276,7 @@ class DizelV16ProConfig:
         default_factory=DistillConfigV16Pro
     )
     dpo: DPOConfigV16Pro = field(default_factory=DPOConfigV16Pro)
+    grpo: GRPOConfigV16Pro = field(default_factory=GRPOConfigV16Pro)
 
     display_name: str = "Dizel 1.6 Pro"
     family: str = "Dizel 1.6"

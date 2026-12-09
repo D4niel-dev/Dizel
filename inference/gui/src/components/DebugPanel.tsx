@@ -1,6 +1,8 @@
-import { useEffect } from "react";
+import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
-import { useChat } from "../store/chatStore";
+import { usePresence } from "../hooks/usePresence";
+import { useChat, type ToastState } from "../store/chatStore";
 import { countCommands, DebugHelp } from "./DebugHelp";
 import { Icon } from "./Icon";
 import { usePanelDrag } from "./usePanelDrag";
@@ -15,17 +17,26 @@ const HELP_TITLE = "Debug commands";
  */
 export function Toast() {
   const toast = useChat((s) => s.toast);
-  const overModal = useChat((s) => s.settingsOpen);
-  if (!toast) return null;
+  const [last, setLast] = useState<ToastState | null>(toast);
+  useEffect(() => {
+    if (toast) setLast(toast);
+  }, [toast]);
+  const presence = usePresence<HTMLDivElement>(Boolean(toast), { enterMs: 120, exitMs: 120 });
+  if (!presence.mounted || !last) return null;
+  const shown = toast ?? last;
 
-  return (
+  return createPortal(
     <div
-      className={overModal ? "toast over-modal" : "toast"}
+      key={shown.id}
+      {...presence.presenceProps}
+      ref={presence.ref}
+      className="toast"
       role="status"
       aria-live="polite"
     >
-      {toast}
-    </div>
+      {shown.message}
+    </div>,
+    document.body,
   );
 }
 
@@ -35,10 +46,14 @@ export function Toast() {
 export function DebugPanel() {
   const panel = useChat((s) => s.debugPanel);
   const close = useChat((s) => s.closeDebugPanel);
-  const drag = usePanelDrag();
+  const presence = usePresence<HTMLDivElement>(Boolean(panel), { enterMs: 180, exitMs: 190 });
+  const drag = usePanelDrag(presence.ref);
+  const lastPanel = useRef(panel);
+  if (panel) lastPanel.current = panel;
+  const shownPanel = panel ?? lastPanel.current;
 
-  const isHelp = panel?.title === HELP_TITLE;
-  const commandCount = isHelp && panel ? countCommands(panel.body) : 0;
+  const isHelp = shownPanel?.title === HELP_TITLE;
+  const commandCount = isHelp && shownPanel ? countCommands(shownPanel.body) : 0;
 
   useEffect(() => {
     if (!panel) return;
@@ -53,17 +68,18 @@ export function DebugPanel() {
     if (!panel) drag.cancelDrag();
   }, [panel]);
 
-  if (!panel) return null;
+  if (!presence.mounted || !shownPanel) return null;
 
   return (
     <div
+      {...presence.presenceProps}
       ref={drag.ref}
       className={`debug-panel${drag.pos ? " is-moved" : ""}${
         drag.dragging ? " is-dragging" : ""
       }`}
       style={drag.pos ? { left: drag.pos.x, top: drag.pos.y } : undefined}
       role="dialog"
-      aria-label={panel.title}
+      aria-label={shownPanel.title}
     >
       <div
         className="debug-panel-head"
@@ -84,7 +100,7 @@ export function DebugPanel() {
         >
           <Icon name="more" size={13} />
         </span>
-        <span className="debug-panel-title">{panel.title}</span>
+        <span className="debug-panel-title">{shownPanel.title}</span>
         {isHelp && (
           <span className="debug-panel-count" title={`${commandCount} commands`}>
             {commandCount}
@@ -95,9 +111,9 @@ export function DebugPanel() {
         </button>
       </div>
       {isHelp ? (
-        <DebugHelp body={panel.body} />
+        <DebugHelp body={shownPanel.body} />
       ) : (
-        <pre className="debug-panel-body">{panel.body}</pre>
+        <pre className="debug-panel-body">{shownPanel.body}</pre>
       )}
     </div>
   );

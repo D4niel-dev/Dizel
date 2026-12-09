@@ -1,5 +1,7 @@
+import { useRef, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 
+import { usePresence } from "../hooks/usePresence";
 import type { ContextUsage } from "../services/api";
 
 /**
@@ -27,13 +29,16 @@ const COLORS = {
   reserved: "#fb923c",
 };
 
-export function ContextPanel({
-  usage,
-  anchor,
-}: {
+export interface ContextPanelProps {
   usage: ContextUsage | null;
   anchor: { left: number; top: number; width: number } | null;
-}) {
+}
+
+export function ContextPanel({ usage, anchor }: ContextPanelProps) {
+  const lastAnchor = useRef<ContextPanelProps["anchor"]>(null);
+  if (anchor) lastAnchor.current = anchor;
+  const presence = usePresence<HTMLDivElement>(Boolean(anchor), { enterMs: 180, exitMs: 190 });
+  const current = lastAnchor.current;
   const total = usage?.total ?? 0;
   const used = usage?.used ?? 0;
   const reserved = usage?.reserved ?? 0;
@@ -98,31 +103,31 @@ export function ContextPanel({
     });
   }
 
+  if (!presence.mounted || !current) return null;
+
   // The status bar clips its overflow, so the panel mounts on the body and is
   // placed above the trigger instead of being a child of it.
   const width = 266;
-  // Positioned with , not : the popover-in animation sets a
-  // transform, and an animation beats an inline style, so translateY was ignored
-  // and the panel rendered downward off-screen.
-  const left = anchor
-    ? Math.max(8, Math.min(anchor.left, window.innerWidth - width - 12))
-    : 0;
+  const left = Math.max(8, Math.min(current.left, window.innerWidth - width - 12));
   // The caret points at the meter, not at the panel's centre: the panel is
   // clamped to the viewport, so the two are often not the same.
-  const caret = anchor
-    ? Math.max(14, Math.min(anchor.left + anchor.width / 2 - left, width - 14))
-    : width / 2;
-  const style = anchor
-    ? {
-        position: "fixed" as const,
-        left,
-        bottom: window.innerHeight - anchor.top + 10,
-        ["--ctx-caret" as string]: `${caret}px`,
-      }
-    : { display: "none" as const };
+  const caret = Math.max(14, Math.min(current.left + current.width / 2 - left, width - 14));
+  const style = {
+    position: "fixed",
+    left,
+    bottom: window.innerHeight - current.top + 10,
+    "--ctx-caret": `${caret}px`,
+  } as CSSProperties;
 
   return createPortal(
-    <div className="ctx-panel" style={style} role="dialog" aria-label="Context window">
+    <div
+      {...presence.presenceProps}
+      ref={presence.ref}
+      className="ctx-panel"
+      style={style}
+      role="dialog"
+      aria-label="Context window"
+    >
       <div className="ctx-panel-head">
         <span>Context window</span>
         <b>

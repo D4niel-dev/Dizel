@@ -21,6 +21,7 @@ Render fixtures
   /debug markdown    append every markdown style
   /debug thought     append a thinking turn
   /debug tools       append grep/read/edit/write/search tool details
+  /sub [action]      append sub-agent cards; demo | running | waiting | done | failed | clear
   /debug filler [n]  append n filler words (default 400, max 5000)
   /debug error [msg] raise the persistent error notice
 

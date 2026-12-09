@@ -1,4 +1,5 @@
 import type { MessageFeedback } from "../types";
+import * as api from "../services/api";
 
 /**
  * Feedback lives beside the session, keyed by assistant turn and a content
@@ -59,4 +60,32 @@ export function setFeedbackEntry(
   } catch {
     /* quota — feedback is a local convenience */
   }
+}
+
+export interface FeedbackPersistenceInput {
+  sessionId: string;
+  turn: number;
+  content: string;
+  prompt: string;
+  model: string;
+  provider: string;
+  entry: MessageFeedback | null;
+}
+
+export function persistFeedback(input: FeedbackPersistenceInput): void {
+  const { sessionId, turn, content, prompt, model, provider, entry } = input;
+  setFeedbackEntry(sessionId, turn, content, entry);
+  void api
+    .saveFeedback({
+      rating: entry?.rating ?? "removed",
+      session_id: sessionId,
+      message_key: feedbackKey(turn, content),
+      reasons: entry?.reasons ?? [],
+      note: entry?.note ?? "",
+      response: content,
+      prompt,
+      model,
+      provider,
+    })
+    .catch(() => undefined);
 }

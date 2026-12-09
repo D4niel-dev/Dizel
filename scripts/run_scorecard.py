@@ -5,7 +5,9 @@
     python scripts/run_scorecard.py <checkpoint> --device cuda --json
 
 The scorecard is stored under data/scorecards/ and shown in both clients for
-as long as the checkpoint file is unchanged.
+as long as the checkpoint file is unchanged. The suite pins its own system
+prompt, sampling, and output ceiling, so a card is comparable with one the
+app produced for another checkpoint.
 """
 
 from __future__ import annotations
@@ -37,13 +39,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", help="Path to a .gguf, .safetensors, or .pt checkpoint")
     parser.add_argument("--device", default="cpu", help="cpu or cuda (default: cpu)")
-    parser.add_argument(
-        "--max-tokens",
-        type=int,
-        default=128,
-        help="Generation ceiling per case (default: 128)",
-    )
     parser.add_argument("--json", action="store_true", help="Print the record as JSON")
+    parser.add_argument(
+        "--mode",
+        default="",
+        choices=["", *sorted(suite.MODE_PROFILES)],
+        help="Score one mode suite (fast, coding, planning, thinking-deep, …)",
+    )
     args = parser.parse_args()
 
     checkpoint = os.path.abspath(args.checkpoint)
@@ -62,18 +64,40 @@ def main() -> int:
         print(f"Could not load the checkpoint: {error}", file=sys.stderr)
         return 1
 
+    # A mode run sends that mode's clause, sampling and reply budget; the core
+    # suite keeps the pinned protocol.
+    request = (
+        suite.mode_overrides(args.mode) if args.mode else {
+            "system_prompt": suite.EVAL_SYSTEM_PROMPT,
+            "sampling": suite.EVAL_SAMPLING,
+            "max_tokens": suite.EVAL_MAX_TOKENS,
+        }
+    )
+
     def handler(prompt: str) -> str:
         return backend.generate(
             [{"role": "user", "content": prompt}],
-            "",
-            {},
-            args.max_tokens,
+            request["system_prompt"],
+            request["sampling"],
+            request["max_tokens"],
             lambda token: None,
         )
 
     try:
-        card = suite.run_core_suite(handler, checkpoint=os.path.basename(checkpoint))
-        record = scorecards.save(checkpoint, card)
+        if args.mode:
+            card = suite.run_mode_suite(
+                args.mode, handler, checkpoint=os.path.basename(checkpoint)
+            )
+            record = scorecards.save(
+                scorecards.variant_key(checkpoint, args.mode), card
+            )
+        else:
+            card = suite.run_core_suite(
+                handler,
+                checkpoint=os.path.basename(checkpoint),
+                settings=suite.EVAL_SETTINGS,
+            )
+            record = scorecards.save(checkpoint, card)
     except Exception as error:
         print(f"Evaluation failed: {error}", file=sys.stderr)
         return 1

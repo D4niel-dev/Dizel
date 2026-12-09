@@ -25,8 +25,10 @@ the CPU-only data-preparation pipeline.
 
 from __future__ import annotations
 
+from fractions import Fraction
 import hashlib
 import json
+import math
 import os
 import re
 from typing import Iterable, Optional
@@ -51,17 +53,27 @@ __all__ = [
     "CONTROL_TOKEN_RE",
     "normalize_messages",
     "normalize_prompt_messages",
+    "messages_hash",
+    "prompt_hash_for_record",
     "format_chat_tokens",
     "assistant_token_count",
     "build_sft_example",
     "build_dpo_example",
+    "build_grpo_example",
     "looks_like_dpo_record",
+    "extract_verifiable_answer",
+    "normalize_verifiable_answer",
+    "answers_equivalent",
+    "score_verifiable_completion",
     "ChatSFTDataset",
     "DPODataset",
+    "GRPODataset",
     "sft_collate_fn",
     "distill_collate_fn",
     "dpo_collate_fn",
+    "grpo_collate_fn",
     "compute_log_probs",
+    "compute_token_log_probs",
 ]
 
 DIZEL_SYSTEM_PROMPT = (
@@ -272,6 +284,32 @@ def messages_hash(messages: Iterable[dict]) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
+def prompt_hash_for_record(record: dict, kind: str) -> str:
+    """Stable split key shared by SFT, KD, DPO, and GRPO records.
+
+    SFT/KD records are full conversations; their prompt is the conversation
+    with trailing assistant turns removed.  DPO and GRPO records carry an
+    explicit ``prompt_messages`` list.  Normalising both sides makes a
+    preference/RL prompt and the SFT/KD conversation it came from land in the
+    same split.
+    """
+    if kind in ("dpo", "grpo"):
+        messages = record.get("prompt_messages")
+        if not isinstance(messages, list):
+            return ""
+        messages = normalize_prompt_messages({"messages": messages})
+    else:
+        messages = record.get("messages")
+        if not isinstance(messages, list):
+            return ""
+        messages = normalize_messages({"messages": messages})
+        while messages and messages[-1]["role"] == "assistant":
+            messages.pop()
+    if not messages:
+        return ""
+    return messages_hash(messages)
+
+
 def format_chat_tokens(
     messages: list[dict],
     tokenizer,
@@ -366,8 +404,11 @@ def build_dpo_example(
     max_prompt_length: int,
 ) -> Optional[dict]:
     """Build a DPO pair using the same ChatML prompt contract as SFT."""
+    # Apply the same identity rewrite to both sides.  Rewriting only the
+    # chosen answer would turn a foreign self-identification in the rejected
+    # answer into a spurious identity preference.
     chosen = rewrite_identity(_text(chosen)).strip()
-    rejected = _text(rejected).strip()
+    rejected = rewrite_identity(_text(rejected)).strip()
     if not chosen or not rejected or chosen == rejected:
         return None
     if CONTROL_TOKEN_RE.search(chosen) or CONTROL_TOKEN_RE.search(rejected):
@@ -420,6 +461,163 @@ def build_dpo_example(
 
 def looks_like_dpo_record(record: dict) -> bool:
     return bool(record.get("chosen") and record.get("rejected"))
+
+
+# ---------------------------------------------------------------------------
+# Verifiable math / reasoning helpers (GRPO)
+# ---------------------------------------------------------------------------
+_GSM8K_HASH_RE = re.compile(r"####\s*([^\n]+)")
+_TEXT_WRAPPER_RE = re.compile(r"\\(?:text|mathrm|mathbf|textbf|mbox)\s*\{([^{}]*)\}")
+_FRAC_RE = re.compile(r"\\(?:d|t)?frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}")
+
+
+def _last_boxed(text: str) -> str:
+    """Extract the last balanced ``\\boxed{...}`` body from ``text``."""
+    needle = "\\boxed{"
+    pos = text.rfind(needle)
+    if pos < 0:
+        return ""
+    i = pos + len(needle)
+    depth = 1
+    out: list[str] = []
+    while i < len(text) and depth > 0:
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+            out.append(ch)
+        elif ch == "}":
+            depth -= 1
+            if depth > 0:
+                out.append(ch)
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out).strip() if depth == 0 else ""
+
+
+def extract_verifiable_answer(text: str) -> str:
+    """Extract a ``\\boxed{...}`` or ``#### ...`` final answer, or ``''``."""
+    if not text or not isinstance(text, str):
+        return ""
+    boxed = _last_boxed(text)
+    if boxed:
+        return boxed
+    matches = _GSM8K_HASH_RE.findall(text)
+    if matches:
+        return matches[-1].strip()
+    return ""
+
+
+def normalize_verifiable_answer(raw: str, max_chars: int = 64) -> str:
+    """Canonicalize a short verifiable math/logic answer, or return ``''``."""
+    if raw is None:
+        return ""
+    s = _text(str(raw))
+    if not s or "\n" in s:
+        return ""
+    s = s.strip("$").strip()
+    for token in ("\\left", "\\right", "\\!", "\\,", "\\;", "\\:", "\\ "):
+        s = s.replace(token, "")
+    # Unwrap simple \text{...} wrappers and canonicalize \frac{a}{b} -> (a)/(b)
+    # or a/b when atomic.
+    for _ in range(3):
+        s = _TEXT_WRAPPER_RE.sub(r"\1", s)
+        s = _FRAC_RE.sub(r"(\1)/(\2)", s)
+    s = s.replace("\\dfrac", "\\frac").replace("\\tfrac", "\\frac")
+    s = s.replace(" ", "").rstrip(".")
+    # Strip thousands separators in plain numbers (e.g. 1,234 -> 1234).
+    if re.fullmatch(r"[-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?", s):
+        s = s.replace(",", "")
+    if s.endswith("\\%"):
+        s = s[:-2] + "%"
+    # Simplify (a)/(b) -> a/b when both sides are plain integers.
+    m = re.fullmatch(r"\(([-+]?\d+)\)/\(([-+]?\d+)\)", s)
+    if m:
+        s = f"{m.group(1)}/{m.group(2)}"
+    if not s or len(s) > max_chars:
+        return ""
+    return s
+
+
+def _as_rational(norm: str) -> Optional[Fraction]:
+    clean = norm[:-1] if norm.endswith("%") else norm
+    if re.fullmatch(r"[-+]?\d+", clean):
+        return Fraction(int(clean), 1)
+    if re.fullmatch(r"[-+]?\d+/\d+", clean):
+        num, den = clean.split("/", 1)
+        den_i = int(den)
+        return Fraction(int(num), den_i) if den_i != 0 else None
+    if re.fullmatch(r"[-+]?\d*\.\d+", clean):
+        try:
+            return Fraction(clean)
+        except (ValueError, ZeroDivisionError):
+            return None
+    return None
+
+
+def answers_equivalent(pred_raw: str, gold_raw: str) -> bool:
+    """True when ``pred_raw`` and ``gold_raw`` normalize to the same answer."""
+    pred = normalize_verifiable_answer(pred_raw)
+    gold = normalize_verifiable_answer(gold_raw, max_chars=128)
+    if not pred or not gold:
+        return False
+    if pred.lower() == gold.lower():
+        return True
+    # Only compare numerically when percentage units match.
+    if pred.endswith("%") != gold.endswith("%"):
+        return False
+    rp = _as_rational(pred)
+    rg = _as_rational(gold)
+    if rp is not None and rg is not None:
+        return rp == rg
+    try:
+        fp = float(pred[:-1] if pred.endswith("%") else pred)
+        fg = float(gold[:-1] if gold.endswith("%") else gold)
+        if math.isfinite(fp) and math.isfinite(fg):
+            return abs(fp - fg) <= 1e-6 * max(1.0, abs(fg))
+    except ValueError:
+        pass
+    return False
+
+
+def score_verifiable_completion(
+    completion: str,
+    gold_answer: str,
+    format_bonus: float = 0.1,
+) -> tuple[float, bool, str]:
+    """Return ``(reward, correct, extracted_answer)`` for a GRPO rollout."""
+    extracted = extract_verifiable_answer(completion)
+    norm_pred = normalize_verifiable_answer(extracted, max_chars=128)
+    if not norm_pred:
+        return 0.0, False, ""
+    correct = answers_equivalent(norm_pred, gold_answer)
+    reward = (1.0 + float(format_bonus)) if correct else float(format_bonus)
+    return reward, correct, norm_pred
+
+
+def build_grpo_example(
+    prompt_messages: list[dict],
+    answer: str,
+    tokenizer,
+    max_prompt_length: int,
+) -> Optional[dict]:
+    """Build a verifiable GRPO prompt record using the Qwen ChatML contract."""
+    norm_answer = normalize_verifiable_answer(answer)
+    if not norm_answer or CONTROL_TOKEN_RE.search(norm_answer):
+        return None
+    try:
+        prompt_ids, _ = format_chat_tokens(
+            prompt_messages, tokenizer, add_generation_prompt=True
+        )
+    except ValueError:
+        return None
+    if not prompt_ids or len(prompt_ids) > max_prompt_length:
+        return None
+    return {
+        "prompt_ids": np.asarray(prompt_ids, dtype=np.int32),
+        "prompt_tokens": int(len(prompt_ids)),
+        "answer": norm_answer,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -530,6 +728,55 @@ class DPODataset(Dataset):
         )
 
 
+class GRPODataset(Dataset):
+    """Verifiable math/reasoning prompts for online GRPO rollouts."""
+
+    def __init__(
+        self,
+        records: list[dict],
+        tokenizer,
+        max_prompt_length: int,
+    ):
+        self.samples = []
+        self.tokenizer = tokenizer
+        self.max_prompt_length = max_prompt_length
+        skipped = 0
+        for record in records:
+            prompt_messages = record.get("prompt_messages")
+            if not isinstance(prompt_messages, list):
+                skipped += 1
+                continue
+            prompt_messages = normalize_prompt_messages(
+                {"messages": prompt_messages}
+            )
+            if not prompt_messages:
+                skipped += 1
+                continue
+            example = build_grpo_example(
+                prompt_messages,
+                record.get("answer", ""),
+                tokenizer,
+                max_prompt_length,
+            )
+            if example is None:
+                skipped += 1
+                continue
+            example["source"] = record.get("source", "")
+            self.samples.append(example)
+        if skipped:
+            print(f"  [posttrain] skipped {skipped:,} unusable GRPO prompts")
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, index):
+        sample = self.samples[index]
+        return (
+            torch.from_numpy(sample["prompt_ids"].astype(np.int64)),
+            sample["answer"],
+        )
+
+
 # ---------------------------------------------------------------------------
 # Collation
 # ---------------------------------------------------------------------------
@@ -579,14 +826,70 @@ def dpo_collate_fn(batch, pad_id: int = 0):
     return c_x, c_y, c_m, r_x, r_y, r_m
 
 
+def grpo_collate_fn(batch):
+    """Keep variable-length prompt tensors + gold answers as a list."""
+    prompts, answers = zip(*batch)
+    return list(prompts), list(answers)
+
+
+def compute_token_log_probs(
+    model,
+    input_ids: torch.Tensor,
+    labels: torch.Tensor,
+    loss_mask: torch.Tensor,
+    return_aux: bool = False,
+    chunk_tokens: int = 2048,
+):
+    """Per-token completion log-probabilities ``(B, T)`` without ``(B, T, V)`` fp32 allocs."""
+    attention_mask = (labels != -1).long()
+    if return_aux:
+        logits, _, aux = model(
+            input_ids,
+            return_aux=True,
+            attention_mask=attention_mask,
+        )
+    else:
+        logits, _ = model(input_ids, attention_mask=attention_mask)
+        aux = None
+
+    bsz, seqlen, vocab = logits.shape
+    flat_logits = logits.reshape(-1, vocab)
+    flat_labels = labels.clamp(min=0).reshape(-1)
+    token_logp = torch.empty(bsz * seqlen, device=logits.device, dtype=torch.float32)
+    for start in range(0, bsz * seqlen, chunk_tokens):
+        stop = min(start + chunk_tokens, bsz * seqlen)
+        sub = flat_logits[start:stop].float()
+        gathered = sub.gather(-1, flat_labels[start:stop].unsqueeze(-1)).squeeze(-1)
+        token_logp[start:stop] = gathered - torch.logsumexp(sub, dim=-1)
+    masked = token_logp.view(bsz, seqlen) * loss_mask.float()
+    if return_aux:
+        return masked, aux
+    return masked
+
+
 def compute_log_probs(
     model,
     input_ids: torch.Tensor,
     labels: torch.Tensor,
     loss_mask: torch.Tensor,
-) -> torch.Tensor:
-    """Per-sample average completion log-probability for DPO."""
-    logits, _ = model(input_ids)
+    return_aux: bool = False,
+):
+    """Per-sample average completion log-probability for DPO.
+
+    ``labels`` is padded with ``-1``, so it also supplies the full attention
+    mask for the forward pass.  With ``return_aux=True`` the model's router
+    auxiliary statistics are returned alongside the log-probabilities.
+    """
+    attention_mask = (labels != -1).long()
+    if return_aux:
+        logits, _, aux = model(
+            input_ids,
+            return_aux=True,
+            attention_mask=attention_mask,
+        )
+    else:
+        logits, _ = model(input_ids, attention_mask=attention_mask)
+        aux = None
     # Avoid materialising a (B,T,V) float32 log-softmax.  Gather first, then
     # normalise per row in chunks.
     logits = logits.float()
@@ -595,4 +898,7 @@ def compute_log_probs(
     log_z = torch.logsumexp(logits, dim=-1)
     per_token = (gathered - log_z) * loss_mask
     token_count = loss_mask.sum(dim=-1).clamp(min=1)
-    return per_token.sum(dim=-1) / token_count
+    log_probs = per_token.sum(dim=-1) / token_count
+    if return_aux:
+        return log_probs, aux
+    return log_probs

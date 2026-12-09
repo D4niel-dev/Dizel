@@ -73,7 +73,13 @@ class CommitReplyTests(unittest.TestCase):
 
         manager._commit_reply("First words.", True)
 
-        self.assertEqual(manager.history, [{"role": "assistant", "content": "First words."}])
+        self.assertEqual(len(manager.history), 1)
+        entry = manager.history[0]
+        self.assertEqual(entry["role"], "assistant")
+        self.assertEqual(entry["content"], "First words.")
+        # A wall-clock stamp is stored for the transcript; it is view metadata,
+        # so only its presence is asserted here.
+        self.assertIsInstance(entry.get("at"), int)
 
     def test_repeated_continuations_keep_joining(self):
         manager = manager_with(

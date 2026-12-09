@@ -242,12 +242,71 @@ def load_session(session_id: str) -> Optional[Dict]:
     return None
 
 
-def list_sessions() -> List[Dict]:
-    """
-    Return all saved sessions sorted newest-first.
+def summarize_session(data: Dict) -> Dict:
+    """Project a saved session with one pass over its messages."""
+    messages = data.get("messages", [])
+    if not isinstance(messages, list):
+        messages = []
 
-    Each entry: {"id": ..., "title": ..., "created": ..., "preview": ...}
-    """
+    stored_title = data.get("title", "Untitled")
+    needs_title = data.get("title_auto", True) and _is_thin(stored_title)
+    preview = ""
+    saw_assistant = False
+    last_assistant = ""
+    user_title = None
+    assistant_title = None
+
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        content = str(message.get("content") or "")
+        if role == "assistant":
+            if not saw_assistant:
+                saw_assistant = True
+                preview = content[:60].replace("\n", " ")
+            if content.strip():
+                last_assistant = content
+            if needs_title and assistant_title is None:
+                assistant_title = derive_title(_without_file_blocks(content), 48)
+        elif role == "user" and needs_title and user_title is None:
+            candidate = derive_title(_without_file_blocks(content), 48)
+            if not _is_thin(candidate):
+                user_title = candidate
+
+    title = stored_title
+    if needs_title:
+        if user_title:
+            title = user_title
+        elif assistant_title and not _is_thin(assistant_title):
+            title = assistant_title
+        else:
+            title = "Chat"
+            created = data.get("created", "")
+            if created:
+                try:
+                    title = f"Chat · {datetime.fromisoformat(created).strftime('%d %b')}"
+                except Exception:
+                    pass
+
+    flat_recent = " ".join(last_assistant.split())
+    recent_summary = (
+        flat_recent[:87].rstrip() + "…" if len(flat_recent) > 90 else flat_recent
+    )
+    return {
+        "id": data.get("id", ""),
+        "title": title,
+        "created": data.get("created", ""),
+        "preview": preview,
+        "recent_summary": recent_summary,
+        "pinned": data.get("pinned", False),
+        "archived": data.get("archived", False),
+        "tags": data.get("tags", []),
+    }
+
+
+def list_sessions() -> List[Dict]:
+    """Return pinned/newest summaries, parsing each JSON file once."""
     _ensure_dir()
     sessions = []
     for fname in os.listdir(HISTORY_DIR):
@@ -257,32 +316,11 @@ def list_sessions() -> List[Dict]:
         try:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            # Build a one-line preview from the first assistant message
-            preview = ""
-            for msg in data.get("messages", []):
-                if msg.get("role") == "assistant":
-                    preview = msg["content"][:60].replace("\n", " ")
-                    break
-            title = data.get("title", "Untitled")
-            # An auto title that still says "Hi!" is re-derived here rather than
-            # rewritten to disk — listing is a read, and the next save persists it.
-            if data.get("title_auto", True) and _is_thin(title):
-                title = title_from_messages(
-                    data.get("messages", []), created=data.get("created", "")
-                )
-            sessions.append({
-                "id":      data.get("id", ""),
-                "title":   title,
-                "created": data.get("created", ""),
-                "preview": preview,
-                "pinned":  data.get("pinned", False),
-                "archived": data.get("archived", False),
-                "tags":    data.get("tags", []),
-            })
+            sessions.append(summarize_session(data))
         except Exception:
             continue
 
-    sessions.sort(key=lambda s: (not s.get("pinned", False), s["created"]), reverse=True)
+    sessions.sort(key=lambda s: (s.get("pinned", False), s["created"]), reverse=True)
     return sessions
 
 

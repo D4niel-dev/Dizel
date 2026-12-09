@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -27,6 +28,30 @@ def repo(tmp_path, monkeypatch):
     git(root, "commit", "-q", "-m", "initial")
     monkeypatch.setattr(tools, "_project_root", lambda: root)
     return root
+
+
+def test_repo_status_reports_the_branch_without_a_diff(repo):
+    (repo / "app.py").write_text("print('changed')\n", encoding="utf-8")
+
+    state = git_tools.repo_status()
+
+    assert state["available"] is True
+    assert state["branch"] in {"main", "master"}
+    assert Path(state["root"]).resolve() == repo.resolve()
+    assert any(row["path"] == "app.py" for row in state["files"])
+    assert "diff" not in state
+
+
+def test_repo_status_for_a_plain_folder_is_unavailable(tmp_path, monkeypatch):
+    root = tmp_path / "plain"
+    root.mkdir()
+    monkeypatch.setattr(tools, "_project_root", lambda: root)
+
+    state = git_tools.repo_status()
+
+    assert state["available"] is False
+    assert state["branch"] == ""
+    assert "not a git repository" in state["error"].lower()
 
 
 def test_working_diff_includes_unstaged_changes(repo):
