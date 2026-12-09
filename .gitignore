@@ -22,6 +22,8 @@ venv/
 .envrc
 .venv/
 *.ini
+# The pytest ceiling is project config, not a training file.
+!pytest.ini
 
 # -----------------------
 # Training outputs
