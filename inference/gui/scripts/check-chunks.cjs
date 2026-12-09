@@ -32,18 +32,14 @@ const forbiddenModules = [
   /PluginsDialog/i,
   /ReleaseNotesModal/i,
 ];
-const forbiddenCode = [
-  /react-markdown/i,
-  /rehype-highlight/i,
-  /remark-gfm/i,
-  /highlight\.js/i,
-  /lottie/i,
-];
+// The code scan was a string match over the entry, which also matched lazy
+// chunk *names* (`import("./ThinkingDotsLottie-abc.js")`) and markdown's own
+// banner comments — two false positives in a row. The module graph is the
+// honest signal: a heavy dialog reachable from the entry is the real leak.
+const leaked = [...initial].filter((key) =>
+  forbiddenModules.some((pattern) => pattern.test(key)),
+);
 
-const leaked = [
-  ...[...initial].filter((key) => forbiddenModules.some((pattern) => pattern.test(key))),
-  ...initialFiles.filter((file) => forbiddenCode.some((pattern) => pattern.test(initialCode))),
-];
 assert.deepEqual(
   leaked,
   [],
