@@ -1,16 +1,16 @@
 <div align="center">
-  <img src="docs/assets/demo/Dizel.png" alt="Dizel logo" width="104" height="103">
+  <img src="docs/assets/eval/dizel-wordmark.png" alt="Dizel logo">
 </div>
 
-<h1 align="center">Dizel</h1>
-
 <p align="center">
-  <strong>Dizel 1.5</strong> — a 454.78M-parameter language model built from scratch,<br>
-  with a desktop app and terminal client that run it locally.
+  <strong>Dizel</strong> — small sparse MoE & dense language models trained from scratch,<br>
+  with a local Electron desktop app and Textual TUI (<code>v2.0.5</code>).
 </p>
 
 <p align="center">
-  <a href="https://github.com/D4niel-dev/Dizel/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/D4niel-dev/Dizel?style=flat-square&label=release&color=4457D5"></a>
+  <a href="https://github.com/D4niel-dev/Dizel/releases"><img alt="App release" src="https://img.shields.io/github/v/release/D4niel-dev/Dizel?style=flat-square&label=app&color=4457D5"></a>
+  <a href="https://ollama.com/D4niel-dev/Dizel-1.6-Preview"><img alt="Ollama: Dizel 1.6 Preview" src="https://img.shields.io/badge/ollama-Dizel--1.6--Preview-111114?style=flat-square"></a>
+  <a href="https://huggingface.co/D4-Labs/Dizel-1.6-Preview"><img alt="Hugging Face: D4-Labs/Dizel-1.6-Preview" src="https://img.shields.io/badge/huggingface-D4--Labs%2FDizel--1.6--Preview-FFD21E?style=flat-square&logoColor=black"></a>
   <a href="https://github.com/D4niel-dev/Dizel/blob/main/LICENSE"><img alt="Code license: MIT" src="https://img.shields.io/github/license/D4niel-dev/Dizel?style=flat-square&color=4457D5"></a>
   <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white">
   <img alt="PyTorch 2.1+" src="https://img.shields.io/badge/pytorch-2.1%2B-EE4C2C?style=flat-square&logo=pytorch&logoColor=white">
@@ -25,6 +25,7 @@
 <p align="center">
   <a href="#start-here">Start here</a> ·
   <a href="#quick-start">Quick start</a> ·
+  <a href="#benchmarks-core-v4-161-cases">Benchmarks</a> ·
   <a href="https://d4niel-dev.github.io/Dizel/model.html">Model card</a> ·
   <a href="#training">Training</a> ·
   <a href="#architecture">Architecture</a> ·
@@ -32,19 +33,19 @@
   <a href="https://d4niel-dev.github.io/Dizel/demo.html">Interface demo</a>
 </p>
 
-**Dizel** is a small language model built from scratch, plus the local software that runs it. The repository contains the model architecture, the training pipeline, a Textual terminal client, an Electron desktop app, and the FastAPI sidecar they share.
+**Dizel** is a family of small language models trained from scratch in public, plus the local software that runs them. The repository contains the model architecture, pretraining and post-training pipelines, a GGUF/safetensors converter, a Textual terminal client, an Electron desktop app, and the FastAPI sidecar they share.
 
-The app runs **Dizel 1.5** today. **Dizel 1.6 Flash Preview** is training in public; its weights are not published yet. The v1.5 dense model remains the control and the released artifact.
+**Dizel 1.6 Preview (M1)** (`435.3M` total / `293.7M` active sparse MoE) is live on [Ollama](https://ollama.com/D4niel-dev/Dizel-1.6-Preview) and [Hugging Face](https://huggingface.co/D4-Labs/Dizel-1.6-Preview), more than doubling **Dizel 1.5** on our pinned 161-case `core-v4` scorecard while using 35% fewer active parameters per token. **Dizel 1.6 Flash** (`1.68B` total / `892M` active native Qwen2-MoE) is currently scaling up.
 
-> **Release tags version the app, not the model.** A `v2.x.x` release is the desktop and terminal inference clients plus their shared sidecar — not a model release. The model stays **Dizel 1.5** (with **1.6 Flash Preview** training); model versions live in `model/dizel_info.py` and are tracked separately from the app version.
+> **Release tags version the GUI & TUI app, not the model.** `v2.0.5` is the Electron desktop app, Textual TUI, npm launcher, and FastAPI sidecar release—not a model weight version. Model generations (`Dizel 1.5`, `Dizel 1.6 Preview`, `Dizel 1.6 Flash`) live in `model/dizel_info.py` and ship independently on Ollama and Hugging Face.
 
-> **Status in one line:** v1.5 is shipped and published as F16. v1.6 Flash Preview is a 435.3M-parameter sparse MoE at step 20,500 of 45,777. Nothing from v1.6 is a release yet.
+> **Status in one line:** App **v2.0.5** is live (Agent workspace + mode scorecards); **Dizel 1.6 Preview (M1)** and **Dizel 1.5** are published as verified F16 GGUFs; **Dizel 1.6 Flash (1.68B Qwen2-MoE)** is in Phase A data preparation (`18B` corpus) and staged upcycling.
 
 ---
 
 ## Start here
 
-**Model** · [Status](#status) · [What's new](#whats-new) · [What's coming](#whats-coming) · [Architecture](#architecture) · [VRAM guide](#vram-guide)
+**Model** · [Status](#status) · [Benchmarks](#benchmarks-core-v4-161-cases) · [What's new](#whats-new) · [What's coming](#whats-coming) · [Architecture](#architecture) · [VRAM guide](#vram-guide)
 
 **Use** · [Quick start](#quick-start) · [Using Dizel](#using-dizel) · [Extending Dizel](#extending-dizel)
 
@@ -54,32 +55,52 @@ The app runs **Dizel 1.5** today. **Dizel 1.6 Flash Preview** is training in pub
 
 ## Status
 
-| Track                       | Status                  | What it is                                                                                                                            |
-| --------------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| **Dizel 1.5**               | **Shipped / published** | 454.78M dense decoder. 100K SentencePiece vocabulary, 2,048-token context, F16 GGUF, and the dense control for every v1.6 comparison. |
-| **Dizel 1.6 Flash Preview** | **Training in public**  | 435.3M total / 293.7M active. Four-expert, top-2 dropless MoE. Qwen2.5 tokenizer, ChatML, 2,048-token context. Weights unpublished.   |
-| **Dizel 1.6 Flash**         | **Gated**               | Same Flash architecture, refined checkpoint and post-training. The name is earned only after the six measured gates pass.             |
-| **Dizel 1.6 Pro**           | **Future**              | A separate 1.6B total / 973M active, 8-expert top-4 tier. Configured, not trained. No artifact exists.                                |
+| Track                      | Status                           | What it is                                                                                                                                                                                                                                                       |
+| -------------------------- | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Dizel App (GUI & TUI)**  | **Shipped (`v2.0.5`)**           | Electron + React desktop app, Textual TUI, FastAPI sidecar, and `@d4niel-dev/dizel` npm launcher. Versions the client software independently of model weights.                                                                                                   |
+| **Dizel 1.6 Preview (M1)** | **Published (research preview)** | `435.3M` total / `293.7M` active. 4-expert top-2 dropless MoE, Qwen2.5 151,936 BPE vocab, ChatML. Live F16 GGUFs (`836.1 MB`) on [Ollama](https://ollama.com/D4niel-dev/Dizel-1.6-Preview) and [Hugging Face](https://huggingface.co/D4-Labs/Dizel-1.6-Preview). |
+| **Dizel 1.6 Flash**        | **Scaling (in progress)**        | `1.68B` total / `892.0M` active. 10-expert top-4 + gated shared expert (`+sh=1792`), staged native `qwen2moe` upcycling from Preview M1 pretrain (`step 45,500`) on an `18B` token corpus.                                                                       |
+| **Dizel 1.5**              | **Published (dense baseline)**   | `454.78M` dense decoder. 100K SentencePiece vocabulary, 2,048-token context, F16 GGUF (`ollama run D4niel-dev/Dizel-1.5`). Dense control for all v1.6 comparisons.                                                                                               |
+| **Dizel 1.6 Pro**          | **Planned**                      | Future larger MoE tier (`configs/v16_pro.py`). Configured, not trained; no artifact exists.                                                                                                                                                                      |
 
-### Current pretrain run
+### Benchmarks (`core-v4`, 161 cases)
 
-| Metric          | Value                                                       |
-| --------------- | ----------------------------------------------------------- |
-| Run             | `dizel-1.6-preview-m1-pretrain`                             |
-| Progress        | 20,500 / 45,777 steps (44.8%)                               |
-| Tokens          | 1.343B / 3B                                                 |
-| Bits per byte   | **1.0624** on the fixed 500-document holdout (step 20,500)  |
-| Validation loss | 3.2601 at step 20,500                                       |
-| Throughput      | ~21 s/step on the current T4 run                            |
-| Checkpoint      | Best snapshot synced to Drive; local copy in `checkpoints/` |
+All models below were scored on Dizel's pinned 161-case `core-v4` suite (`temperature=0.2`, `top_p=1.0`, `max_tokens=256`, neutral system prompt) spanning conversation, coding, formatting, MMLU/ARC-Easy/GSM8K reasoning, and bAbI memory recall.
 
-The local `checkpoints/dizel-1.6-preview-m1-best.pt` is a **pretrain snapshot for evaluation**, not an instruct model. It has not been SFT'd, distilled, or released.
+<p align="center">
+  <img src="docs/assets/eval/v16-preview-grouped.png" alt="Dizel 1.6 Preview vs Dizel 1.5 grouped core-v4 breakdown">
+</p>
+
+| Metric (`core-v4`) | **1.6 Preview (`:latest`, 6k SFT)** | 1.6 Preview (`:old`, 2k SFT) | 1.5 SFT      | 1.5 Distill  |
+| ------------------ | -----------------------------------:| ----------------------------:| ------------:| ------------:|
+| Active / Total     | **293.7M / 435.3M**                 | 293.7M / 435.3M              | 454.8M dense | 454.8M dense |
+| Passed (of 161)    | **54**                              | 48                           | 24           | 24           |
+| **Pass rate**      | **33.54%**                          | 29.81%                       | 14.91%       | 14.91%       |
+| **Avg score**      | **34.44%**                          | 30.82%                       | 16.06%       | 15.93%       |
+| Conversation       | **40.87%**                          | 24.12%                       | 16.19%       | 14.14%       |
+| Coding             | 60.00%                              | **65.00%**                   | 45.00%       | 45.00%       |
+| Formatting         | **53.33%**                          | **53.33%**                   | 33.33%       | 26.67%       |
+| Reasoning          | 20.14%                              | **21.55%**                   | 5.70%        | 5.41%        |
+| Memory recall      | 16.67%                              | **25.00%**                   | 0.00%        | 16.67%       |
+
+> **Pretrain & parity baselines:** Preview M1 pretrained on 3B tokens (`1.0624` BPB on the fixed 500-document holdout at step 20,500; best pretrain `val_loss=3.1064` at step 45,500) before ChatML SFT (`:latest` at step 6,000, `val_loss=1.8160`; `:old` at step 2,000, `val_loss=1.8409`). Its F16 GGUF matches PyTorch in live `llama.cpp` to `cos = 0.999999` with `100.00%` top-1 agreement. Note that `core-v4` is a fast internal regression suite, not a 1:1 replacement for full public `lm-evaluation-harness` leaderboards.
 
 ---
 
 ## What's new
 
-**Current maintenance release:** v2.0.5 (2026-12-09) adds an Agent surface beside Chat — a goal plus a folder becomes a persisted task with a live plan, tool activity, deliverables, approvals and follow-up — and mode scorecards that score Fast, Turbo, Ultrafast, Coding, Planning and Deep thinking on their own case sets. See [CHANGELOG.md](CHANGELOG.md) for the full list.
+**Current app release (`v2.0.5`, 2026-12-09 — GUI & TUI clients):**
+
+- **Agent workspace beside Chat:** Turn a goal + project folder into a persisted task with a live plan, tool activity drawers, deliverables, per-task approval policy, stop, and follow-up. Adds `make_dir`, `move_file`, `copy_file`, and `append_file` with live diff sheets and sub-agent report verification.
+- **Mode scorecards (`core-v4` + mode suites):** The Evaluation tab scores `Fast`, `Turbo`, `Ultrafast`, `Coding`, `Planning`, and `Deep thinking` using each mode's actual system clause, sampling, and reply budget.
+- **v1.6 MoE & `qwen2moe` loader support:** `GGUFBackend` auto-detects ChatML templates (`llama` MoE & `qwen2moe`) and reports accurate sparse MoE parameter counts (`435.28 M`, `1.68 B`); `NativeBackend` handles expanded pretrain init checkpoints cleanly; Settings → Model can show training phase/marker badges (`Dizel 1.6 Preview (SFT · M1 · Best)`).
+- See [CHANGELOG.md](CHANGELOG.md) for the complete `v2.0.5` release notes.
+
+**Model & pipeline milestones:**
+
+- **Dizel 1.6 Preview (M1) published:** Verified `836.1 MB` F16 GGUFs (`:latest` & `:old`) and native PyTorch weights are live on [Ollama](https://ollama.com/D4niel-dev/Dizel-1.6-Preview) and [Hugging Face](https://huggingface.co/D4-Labs/Dizel-1.6-Preview).
+- **Staged `qwen2moe` migration for Dizel 1.6 Flash:** Added a function-preserving gated shared expert (`shared_expert` + `shared_expert_gate`), smooth $\alpha$-interpolated routing transition ($w_i(\alpha) = \frac{p_i}{S} S^\alpha$), a 4-branch A/B/C/D migration benchmark in `scripts/expand_v16_checkpoint.py`, and native `qwen2moe` GGUF export verified in live `llama.cpp` (`cos = 0.999998`, `100%` top-1).
+- **Remade docs & model hub:** Rebuilt [d4niel-dev.github.io/Dizel](https://d4niel-dev.github.io/Dizel/) with an interactive 4E/10E MoE router lab, `core-v4` SVG scorecards, and updated guides.
 
 ### 1. The desktop app is Electron now (v2.0.0)
 
@@ -131,37 +152,36 @@ v1.6 moves from a dense FFN to a **4-expert, top-2 dropless MoE**, switches to t
 
 The checkpoint format and loader understand both generations. New v1.6 checkpoints default to ChatML, the Qwen tokenizer, and system prompts even when an older save lacks the metadata flags. v1.5 checkpoints keep their raw `<|role|>` path and SentencePiece tokenizer.
 
-### 6. v1.5 is published as F16
+### 6. Published models ship as F16 GGUF + native `.pt`
 
-The released v1.5 artifact is the **F16 GGUF** (`~1.1 GB`), plus the source `.pt` checkpoint, which the native loader can also run:
+Both **Dizel 1.6 Preview** and **Dizel 1.5** are published as verified **F16 GGUFs** on Ollama and Hugging Face (plus source `.pt` checkpoints for the native loader):
 
 ```bash
+# Dizel 1.6 Preview (435.3M total / 293.7M active MoE, ~836 MB F16)
+ollama run D4niel-dev/Dizel-1.6-Preview
+
+# Dizel 1.5 dense baseline (454.78M dense, ~1.1 GB F16)
 ollama run D4niel-dev/Dizel-1.5
 ```
 
-Q4_K_M and Q8_0 conversions were evaluated and **rejected** for release. Do not present them as supported artifacts. The published tag is F16.
+Q4_K_M and Q8_0 conversions were evaluated and **rejected** for official release (quantization noise degrades small-model generation quality compared to F16 / `.pt`). The published tags are F16.
 
 ### 7. The docs are product-led
 
-`docs/index.html` is now a landing page for the model and the app, not a feature dump. It states the Preview status plainly and shows the live pretrain numbers. The published site is [d4niel-dev.github.io/Dizel](https://d4niel-dev.github.io/Dizel/); `docs/demo.html` is a scripted browser replica of the desktop interface, not the model.
+`docs/index.html` is a landing page for the models and the app, built from `docs/_site/` via `python docs/tools/build_site.py`. It hosts an interactive 4E/10E MoE router lab, live `core-v4` SVG scorecards, and updated guides at [d4niel-dev.github.io/Dizel](https://d4niel-dev.github.io/Dizel/); `docs/demo.html` is a scripted browser replica of the desktop interface, not the live model.
 
 ---
 
 ## What's coming
 
-### v1.6 Flash Preview
+### Dizel 1.6 Flash (`1.68B` total / `892.0M` active, native `qwen2moe`)
 
-The remaining path is fixed:
+Preview M1 (`435.3M` / `293.7M` active) proved the MoE architecture and doubled Dizel 1.5 on `core-v4`. The next milestone scales Preview M1's finished pretrain checkpoint (`step 45,500`, 3B tokens) up to **1.68B Flash** (`24L`, `d=1024`, `10` routed experts `top-4` + `1` gated shared expert):
 
-1. **M1 — SFT:** 6,000 steps on the ChatML assistant-only mix.
-2. **M2 — KD:** token-level distillation from `Qwen/Qwen2.5-0.5B-Instruct`, KL weight 0.5, temperature 2.0.
-3. **M3 — DPO + GRPO:** 1,000 experimental DPO steps with the KD checkpoint as the frozen reference (pairs scored offline with the Skywork reward model), then verifiable GRPO on math/reasoning prompts.
-4. Validate every resume and Drive save from a fresh runtime.
-5. Run the fixed BPB, behavioral, safety, speed, and RAM checks.
-
-Phase A pretraining is complete at 45,777 steps / 3B tokens (435.3M total / 293.7M active). The `-final` pretrain checkpoint is kept as the seed for the 1.55B Flash expansion; that larger build starts after M3 and is not part of the M1–M3 Preview release.
-
-The instruct build ships only after those stages. Preview publication also requires the plan's engineering checks: router health, safety, checkpoint resume, Drive sync, and a documented BPB/behavioral baseline.
+1. **18B benchmark-tuned corpus:** Reuse the cached 3B tokens and stream `+15B` new filtered tokens with an adjusted **`54%` General (`30%` Cosmopedia) / `16%` Code / `16%` Math / `14%` Reasoning** ratio targeted directly at Preview M1's `core-v4` bottlenecks (Reasoning `20%`, Memory recall `17–25%`).
+2. **Staged `qwen2moe` continuation (`pretrain_v16.py --config flash-qwen2moe`):** Start from the function-preserving Stage-1 init (`down_proj=0`, `alpha=0.0`), warm up for 500 steps, cosine-ramp routing normalization `alpha: 0 → 1` over 4,000 steps while adapting the shared expert, and finish Phase A on the expanded corpus.
+3. **Full post-training pipeline:** ChatML SFT → token-level KD (`Qwen/Qwen2.5-7B-Instruct`) → Skywork-filtered DPO → verifiable GRPO on math/reasoning prompts.
+4. **Native `qwen2moe` F16 GGUF export & public evals:** Export with `convert_to_gguf.py --verify`, expand local benchmarking (`core-v5` + `core-v5-lite` for CPU users), and run standard `lm-evaluation-harness` benchmarks alongside the six release gates.
 
 ### Stable Dizel 1.6 Flash: six gates
 
@@ -187,6 +207,14 @@ There is no vision encoder. The model is text-only. The desktop app's image and 
 ---
 
 ## Quick start
+
+### Run Dizel 1.6 Preview right now (Ollama)
+
+```bash
+ollama run D4niel-dev/Dizel-1.6-Preview
+```
+
+Downloads the verified `836.1 MB` F16 GGUF (`:latest`, step-6,000 SFT; use `:old` for the step-2,000 SFT snapshot). Weights are also mirrored on [Hugging Face (`D4-Labs/Dizel-1.6-Preview`)](https://huggingface.co/D4-Labs/Dizel-1.6-Preview).
 
 ### Requirements
 
@@ -289,12 +317,15 @@ Tokens go to stdout; loader and error messages go to stderr.
 
 ### Checkpoints in this repository
 
-| File                                            | Purpose                                                                                      |
-| ----------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `checkpoints/dizel15/dizel-v15-distill-best.pt` | v1.5 distillation student in PyTorch format; unmerged LoRA adapters are folded at load time. |
-| `checkpoints/Dizel-1.5-Distill.gguf`            | Published F16 GGUF for llama.cpp / Ollama.                                                   |
-| `checkpoints/Dizel-1.5-SFT.gguf`                | F16 SFT GGUF.                                                                                |
-| `checkpoints/dizel-1.6-preview-m1-best.pt`      | v1.6 pretrain snapshot for evaluation; **not** an instruct release.                          |
+| File                                                  | Purpose                                                                                            |
+| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `checkpoints/Dizel-1.6-Preview-sft-final-f16.gguf`    | Published 1.6 Preview (`:latest`, step 6,000 SFT) F16 GGUF (`836.1 MB`, `llama` MoE + ChatML).     |
+| `checkpoints/Dizel-1.6-Preview-sft-best-old-f16.gguf` | Published 1.6 Preview (`:old`, step 2,000 SFT) F16 GGUF (`836.1 MB`).                              |
+| `checkpoints/dizel-1.6-preview-m1-best.pt`            | v1.6 Preview pretrain checkpoint (`step 45,500`, `val_loss=3.1064`); expansion seed for 1.6 Flash. |
+| `checkpoints/dizel-1.6-flash-init.pt`                 | Stage-1 function-preserving `1.68B` Qwen2-MoE expanded init (`alpha=0.0`, ready for continuation). |
+| `checkpoints/Dizel-1.5-Distill.gguf`                  | Published v1.5 F16 GGUF for llama.cpp / Ollama (`qwen2` dense).                                    |
+| `checkpoints/Dizel-1.5-SFT.gguf`                      | v1.5 F16 SFT GGUF.                                                                                 |
+| `checkpoints/dizel15/dizel-v15-distill-best.pt`       | v1.5 distillation student in PyTorch format; unmerged LoRA adapters are folded at load time.       |
 
 The loader accepts `.pt`, `.pth`, `.gguf`, `.safetensors`, `.bin`, and `.ckpt`. When a v1.5 `.pt` still contains unmerged LoRA adapters, `dizel_core.model_backend` folds them in memory with `model/lora_merge.py` before building the plain `DizelLM`. Standalone scripts that build the model themselves must do the same fold.
 
@@ -304,11 +335,11 @@ The loader accepts `.pt`, `.pth`, `.gguf`, `.safetensors`, `.bin`, and `.ckpt`. 
 
 ### Local inference
 
-| Format         | Backend                                                   | Notes                                                                                   |
-| -------------- | --------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| `.pt` / `.pth` | Native PyTorch (`dizel_core.model_backend.NativeBackend`) | Loads v1.1, v1.2, v1.5, and v1.6 checkpoints by inspecting the state dict.              |
-| `.safetensors` | Native PyTorch (`SafeTensorsBackend`)                     | Same model path, memory-mapped weights.                                                 |
-| `.gguf`        | `llama-cpp-python` (`GGUFBackend`)                        | v1.5 GGUFs use the `qwen2` llama.cpp architecture and the Dizel `<\|role\|>` chat path. |
+| Format         | Backend                                                   | Notes                                                                                                                    |
+| -------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `.pt` / `.pth` | Native PyTorch (`dizel_core.model_backend.NativeBackend`) | Loads v1.1, v1.2, v1.5, and v1.6 checkpoints by inspecting the state dict.                                               |
+| `.safetensors` | Native PyTorch (`SafeTensorsBackend`)                     | Same model path, memory-mapped weights.                                                                                  |
+| `.gguf`        | `llama-cpp-python` (`GGUFBackend`)                        | Supports v1.5 (`qwen2` dense + `<\|role\|>`), v1.6 Preview (`llama` MoE + ChatML), and v1.6 Flash (`qwen2moe` + ChatML). |
 
 CPU works for all three. CUDA is selected with `--device cuda` in the TUI or the device control in Settings.
 
@@ -422,12 +453,13 @@ Dizel/
 │   ├── format_v15_data.py       # v1.5 pretrain/SFT/distill formatting
 │   ├── generate_math_v15.py     # synthetic math
 │   ├── generate_safety_v15.py   # safety examples
-│   ├── prepare_v16_data.py      # 3B-token Phase A corpus: holdout, tokenize, mix, verify, upload
+│   ├── prepare_v16_data.py      # 18B Phase A corpus (54/16/16/14): holdout, tokenize, mix, verify, upload
 │   └── prepare_v16_posttrain.py # SFT/KD/DPO mixes by token budget
 │
 ├── dizel_core/                  # shared engine for both clients
+│   ├── version.py               # canonical app version (v2.0.5)
 │   ├── chat_manager.py          # atomic load/swap, generation guard, unload
-│   ├── model_backend.py         # native, safetensors, GGUF backends
+│   ├── model_backend.py         # native (.pt), safetensors, GGUF (qwen2 / llama MoE / qwen2moe)
 │   ├── config_manager.py        # settings + encrypted API keys
 │   ├── history_manager.py       # JSON chat sessions
 │   ├── context_trimmer.py       # window trimming + extractive summary
@@ -437,10 +469,10 @@ Dizel/
 │   └── tutorial_manager.py
 │
 ├── api/
-│   ├── main.py                  # FastAPI sidecar, version 2.0.1
+│   ├── main.py                  # FastAPI sidecar (v2.0.5)
 │   ├── security.py              # loopback token auth, origin allowlist
-│   ├── routes/                  # chat, config, health, memory, models, nova, profile, providers, session
-│   └── services/                # chat, config, memory, session wrappers
+│   ├── routes/                  # agent, chat, config, health, memory, models, nova, profile, providers, scorecards, session
+│   └── services/                # agent, chat, config, memory, scorecard, session wrappers
 │
 ├── inference/
 │   ├── tui/                     # Textual terminal client
@@ -457,9 +489,9 @@ Dizel/
 │   │
 │   └── gui/                     # Electron + React + TypeScript desktop app
 │       ├── electron/            # main process, preload, sidecar supervisor
-│       ├── src/                 # React renderer, components, store, services
+│       ├── src/                 # React renderer, Chat + Agent workspaces, store, services
 │       ├── public/              # icons and static assets
-│       └── package.json         # v2.0.1; npm run dev / build / dist
+│       └── package.json         # v2.0.5; npm run dev / build / dist
 │
 ├── tokenizer/
 │   ├── dizel_v15.model          # 100K SentencePiece BPE, byte fallback
@@ -469,9 +501,14 @@ Dizel/
 │   └── train_mila_tokenizer.py
 │
 ├── scripts/
-│   ├── convert_to_gguf.py       # .pt -> GGUF (v1.5 layout)
+│   ├── convert_to_gguf.py       # adaptive .pt -> GGUF (qwen2 dense, llama MoE, qwen2moe) + live llama.cpp verify
+│   ├── test_convert_gguf.py     # GGUF round-trip & live llama.cpp regression tests
+│   ├── expand_v16_checkpoint.py # 435M -> 1.68B Qwen2-MoE upcycling + 4-branch A/B/C/D migration benchmark
+│   ├── test_expand_v16.py       # upcycling, Stage-1 identity, gradient flow & Stage-2 alpha tests
+│   ├── sync_upload_v16.py       # sync training code + LF SHA-256 manifest to upload/v1.6/code/
 │   ├── convert_to_safetensors.py
 │   ├── eval_holdout_bpb.py      # fixed byte-level holdout BPB
+│   ├── run_scorecard.py         # pinned core-v4 & mode scorecard runner
 │   ├── smoke_test_v16.py        # architecture/router/checkpoint smoke tests
 │   ├── score_dpo_pairs_v16.py   # Skywork RM scoring + filtered DPO train/val split
 │   ├── test_reward_filter_v16.py
@@ -581,23 +618,41 @@ v1.6 is the MoE path. The single source of truth is `configs/v16_flash.py` (`DIZ
 | Embeddings                | Tied input/output                                        |
 | Dropout                   | 0.0                                                      |
 
-#### 1. Build the Phase A corpus
+#### 1. Build the Phase A corpus (`18B` benchmark-tuned mix)
 
 ```bash
-python pipelines/prepare_v16_data.py --stage all --target-tokens 3B
+# Reuses cached 3B tokens in data/v16/source_tokens/ and streams +15B new tokens
+# Mix: 54% General (70% fineweb-edu 100BT + 30% cosmopedia), 16% Code, 16% Math, 14% Reasoning
+python pipelines/prepare_v16_data.py --stage tokenize --target-tokens 18B
+python pipelines/prepare_v16_data.py --stage mix --target-tokens 18B --force
+python pipelines/prepare_v16_data.py --stage verify --target-tokens 18B
 ```
 
-This builds the fixed 500-document holdout, tokenizes the sources with the Qwen tokenizer, mixes them to the target token count, verifies the packed shards, and can upload them to Drive with `--drive-dir` or `--rclone-remote`. The output is `data/v16/` with `train/`, `val/`, `holdout/`, `manifest.json`, and checksums.
+This preserves the fixed 500-document Wikipedia holdout, streams/filters/deduplicates and tokenizes each source with the Qwen2.5 tokenizer, packs `train/` and `val/` uint32 shards, verifies checksums, and can upload them to Drive with `--drive-dir` or `--rclone-remote`.
 
-#### 2. Pretrain
+#### 2. Staged expansion & pretraining (435M Preview → 1.68B Flash `qwen2moe`)
 
 ```bash
+# Stage 1: Function-preserving expansion (adds zero-init gated shared expert, alpha=0.0)
+python scripts/expand_v16_checkpoint.py \
+  --source checkpoints/dizel-1.6-preview-m1-best.pt \
+  --output checkpoints/dizel-1.6-flash-init.pt \
+  --qwen2moe --verify 4
+
+# Optional: Run the 4-branch (A/B/C/D) migration diagnostic before resuming GPU training
+python scripts/expand_v16_checkpoint.py \
+  --source checkpoints/dizel-1.6-preview-m1-best.pt \
+  --qwen2moe --eval-branches 4 --data data/v16/val
+
+# Stages 2 & 3: Resume Phase A with smooth cosine alpha: 0 -> 1 ramp + shared-expert adaptation
 python training/pretrain_v16.py \
+  --config flash-qwen2moe \
+  --resume checkpoints/dizel-1.6-flash-init.pt \
   --tokenized_data_dir data/v16 \
-  --batch_size 2 --grad_accum 16
+  --batch_size 16 --grad_accum 2
 ```
 
-That is 65,536 tokens per optimizer step: `2 × 16 × 2,048`. The run is 45,777 steps, 3B tokens, bf16, with gradient checkpointing.
+Each optimizer step processes 65,536 tokens (`16 × 2 × 2,048` on A100 40 GB, or `2 × 16 × 2,048` on T4). `flash-qwen2moe` holds `alpha=0.0` for 500 warmup steps, cosine-ramps `alpha: 0 → 1` over 4,000 steps (~262M tokens), and logs `routing_alpha`, `topk_mass`, `shared_gate_mean`, `shared_out_ratio`, and `shared_grad_norm` alongside router entropy and per-expert shares.
 
 **Split the step for the GPU you have.** The 65,536-token budget is fixed by the LR schedule, but the `batch_size × grad_accum` split is not: it decides how many micro-batches — and how many Python kernel launches and device syncs — one optimizer step costs. On an A100 40 GB use `--batch_size 16 --grad_accum 2` (or `8 × 4` if you want more headroom). `--batch_size 1 --grad_accum 32` is the 16 GB fallback; it issues 8–16× more micro-steps per update and leaves a large GPU waiting on the CPU between them. Every split consumes the same 32 windows per step, so the token stream and LR schedule are unchanged.
 
@@ -656,7 +711,7 @@ ChatML, assistant-only loss, max length ceiling 2,048, batch 16 × 1, lr 1.5e-5,
 
 **A100 utilization.** The 151k-vocabulary head is the reason SFT used to run at batch 1: full logits for 16 × 2,048 tokens are ~20 GB in fp32, and backward needs a gradient of the same size. `--loss_chunk_tokens` runs the head and cross-entropy in token chunks and recomputes each chunk in backward, the same path the pretrainer used to reach ~27k tok/s. Gradient checkpointing stays on. `--batch_size 32 --grad_accum 1` is the next step up if the first run stays under ~30 GB, and `--loss_chunk_tokens 0` restores the single-shot head for comparison. `tok/s` is computed from real (unpadded) tokens in the window, so it reflects the data's ~235-token average rather than the 2,048 ceiling; compare it across runs, not against the pretrainer's packed-sequence number.
 
-Post-training builds its model from the **checkpoint's own `model_cfg`**, not from `configs/v16_flash.py`. One bundle therefore post-trains the 435M Preview and any later expanded checkpoint without a config swap; a genuinely mismatched checkpoint is still rejected by the loader. `configs/v16_flash.py` describes the 1.55B expansion target and is used by pretraining and `scripts/expand_v16_checkpoint.py`.
+Post-training builds its model from the **checkpoint's own `model_cfg`**, not from `configs/v16_flash.py`. One bundle therefore post-trains the 435M Preview and any later expanded checkpoint without a config swap; a genuinely mismatched checkpoint is still rejected by the loader. `configs/v16_flash.py` describes the 1.55B (base) / 1.68B (`flash-qwen2moe`) expansion target and is used by pretraining and `scripts/expand_v16_checkpoint.py`.
 
 #### 5. Token-level KD
 
@@ -732,12 +787,12 @@ A T4 has no native bf16 or flash kernel. `make_amp_context` already downgrades t
 
 Keep the **records per optimizer step** identical to the A100 recipes so the step counts and optimizer trajectory still match; only the micro-batch shape changes:
 
-| phase | T4 overrides |
-| ----- | ------------ |
-| SFT   | `--batch_size 2 --grad_accum 8 --loss_chunk_tokens 2048` |
+| phase | T4 overrides                                                                                               |
+| ----- | ---------------------------------------------------------------------------------------------------------- |
+| SFT   | `--batch_size 2 --grad_accum 8 --loss_chunk_tokens 2048`                                                   |
 | KD    | `--batch_size 1 --grad_accum 16 --teacher_model Qwen/Qwen2.5-0.5B-Instruct --optim adamw --max_steps 2550` |
-| DPO   | `--batch_size 1 --grad_accum 16 --max_length 1536 --max_prompt_length 768 --max_steps 1000` |
-| GRPO  | `--batch_size 1 --grad_accum 4 --max_length 1024 --max_prompt_length 512 --max_new_tokens 384` |
+| DPO   | `--batch_size 1 --grad_accum 16 --max_length 1536 --max_prompt_length 768 --max_steps 1000`                |
+| GRPO  | `--batch_size 1 --grad_accum 4 --max_length 1024 --max_prompt_length 512 --max_new_tokens 384`             |
 
 Add `--eval_interval 500 --eval_iters 100 --save_interval 1000` on T4; the A100 defaults (500 eval batches every 250 steps) spend more time evaluating than training on a T4. The 0.5B teacher costs quality versus the 7B one but is the only teacher that fits alongside the student; 2,550 KD steps is one epoch. `batch_size`, `grad_accum`, and `max_length` are part of the resume signature, so keep the same flags when you resume a T4 run — and note that a run started on T4 cannot be resumed on A100 (or vice versa) without a signature mismatch.
 
@@ -899,12 +954,13 @@ All four experts are stored in memory even though only two fire per token. That 
 
 ### Parameter accounting
 
-| Model                   | Total   | Active / token | Embedding             | Layers | d_model | Q / KV heads | FFN                      |
-| ----------------------- | -------:| --------------:| ---------------------:| ------:| -------:| ------------:| ------------------------ |
-| Dizel 1.5               | 454.78M | 454.78M        | 100,000 × 1,024, tied | 28     | 1,024   | 16 / 8       | SwiGLU 3,072             |
-| Dizel 1.6 Flash Preview | 435.3M  | 293.7M         | 151,936 × 768, tied   | 20     | 768     | 12 / 6       | 4 experts × 1,536, top-2 |
+| Model                        | Total    | Active / token | Embedding             | Layers | d_model | Q / KV heads | FFN / Experts                                      |
+| ---------------------------- | --------:| --------------:| ---------------------:| ------:| -------:| ------------:| -------------------------------------------------- |
+| Dizel 1.5                    | 454.78M  | 454.78M        | 100,000 × 1,024, tied | 28     | 1,024   | 16 / 8       | Dense SwiGLU 3,072                                 |
+| Dizel 1.6 Preview (M1)       | 435.3M   | 293.7M         | 151,936 × 768, tied   | 20     | 768     | 12 / 6       | 4 experts × 1,536, top-2 (no shared expert)        |
+| Dizel 1.6 Flash (`qwen2moe`) | 1,684.7M | 892.0M         | 151,936 × 1,024, tied | 24     | 1,024   | 16 / 8       | 10 experts × 1,792, top-4 + 1 gated shared (1,792) |
 
-The v1.6 count includes every expert. The active count includes the embeddings, attention, norms, router, and the two selected experts per layer.
+The v1.6 counts include every routed expert (plus the gated shared expert on Flash). The active count includes embeddings, attention, norms, router, the active top-k experts, and the always-on shared expert where configured.
 
 ---
 
@@ -937,13 +993,14 @@ If validation loss plateaus early:
 
 The numbers below are practical starting points, not guarantees. Activation memory dominates training; KV cache and context length dominate inference.
 
-| Model                   | Params                       | Published artifact                       | Inference                  | Training                                                 |
-| ----------------------- | ----------------------------:| ---------------------------------------- | -------------------------- | -------------------------------------------------------- |
-| Dizel v1.2              | ~205M                        | `.pt`                                    | ~1 GB                      | ~4–6 GB                                                  |
-| Dizel 1.5               | 454.78M                      | F16 GGUF ~1.1 GB; `.pt` ~2.0 GB          | ~1.5–2.5 GB incl. KV cache | 16 GB T4 with batch 2 × 2,048 + gradient checkpointing   |
-| Dizel 1.6 Flash Preview | 435.3M total / 293.7M active | `.pt` ~5.2 GB (includes optimizer state) | ~1.5–2.5 GB incl. KV cache | 16 GB T4 with batch 1–2 × 2,048 + gradient checkpointing |
+| Model                        | Params                       | Artifact                                      | Inference                  | Training                                                  |
+| ---------------------------- | ----------------------------:| --------------------------------------------- | -------------------------- | --------------------------------------------------------- |
+| Dizel v1.2                   | ~205M                        | `.pt`                                         | ~1 GB                      | ~4–6 GB                                                   |
+| Dizel 1.5                    | 454.78M                      | F16 GGUF ~1.1 GB; `.pt` ~2.0 GB               | ~1.5–2.5 GB incl. KV cache | 16 GB T4 with batch 2 × 2,048 + gradient checkpointing    |
+| Dizel 1.6 Preview (M1)       | 435.3M total / 293.7M active | F16 GGUF `836.1 MB`; `.pt` ~4.9 GB (w/ optim) | ~1.2–2.0 GB incl. KV cache | 16 GB T4 / 40 GB A100 with gradient checkpointing         |
+| Dizel 1.6 Flash (`qwen2moe`) | 1.68B total / 892.0M active  | F16 GGUF `~3.52 GB` (test export)             | ~4–5 GB incl. KV cache     | 40–80 GB A100 with bf16 + chunked LM head + checkpointing |
 
-The 5.2 GB v1.6 checkpoint is a **training snapshot** with optimizer state. It is not the inference footprint.
+The ~4.9 GB v1.6 `.pt` file is a **training snapshot** with optimizer state, not the inference footprint.
 
 If you hit CUDA OOM:
 
@@ -974,10 +1031,14 @@ Add the provider to `api/routes/providers.py` and `dizel_core`'s provider regist
 ### Export
 
 ```bash
-# GGUF for llama.cpp / Ollama
+# Auto-detects architecture & tokenizer, exports F16 GGUF, and verifies in live llama.cpp:
+#   - v1.5 dense          -> qwen2
+#   - v1.6 Preview (4E)   -> llama MoE (exact softmax -> top-k -> renormalize)
+#   - v1.6 Flash (10E+sh) -> qwen2moe (native NeoX RoPE + gated shared expert)
 python scripts/convert_to_gguf.py \
-  --checkpoint checkpoints/dizel15/dizel-v15-distill-best.pt \
-  --tokenizer tokenizer/dizel_v15.model
+  --checkpoint checkpoints/dizel-1.6-preview-m1-sft-final.pt \
+  --output checkpoints/Dizel-1.6-Preview-sft-final-f16.gguf \
+  --dtype float16 --verify
 
 # safetensors + Hugging Face config
 python scripts/convert_to_safetensors.py \
@@ -985,7 +1046,7 @@ python scripts/convert_to_safetensors.py \
   --tokenizer tokenizer/dizel_v15.model
 ```
 
-The v1.5 GGUF uses the `qwen2` architecture identifier for llama.cpp compatibility. It is **not** a Qwen model or a Qwen fine-tune; Qwen2.5-0.5B-Instruct was only the distillation teacher.
+The GGUF architecture identifier (`qwen2`, `llama`, or `qwen2moe`) describes the `llama.cpp` **compute graph topology**, not model lineage. Dizel models are trained from scratch and are not Llama or Qwen fine-tunes.
 
 ### Do not add a vision path to 1.6
 
@@ -996,16 +1057,19 @@ The 1.6 plan is text-only. A vision encoder would change the architecture, token
 ## FAQ
 
 **Can I run Dizel 1.6 today?**  
-No. The app runs v1.5. The v1.6 weights are unpublished. A local pretrain snapshot exists for evaluation, but it is not an instruct model.
+Yes. **Dizel 1.6 Preview (M1)** is live on [Ollama](https://ollama.com/D4niel-dev/Dizel-1.6-Preview) (`ollama run D4niel-dev/Dizel-1.6-Preview`) and [Hugging Face](https://huggingface.co/D4-Labs/Dizel-1.6-Preview), and loads directly in the Dizel Desktop app and TUI (`v2.0.5`). The larger **1.6 Flash (`1.68B`)** scale-up is currently in progress.
 
-**Is Dizel 1.6 a Qwen fine-tune?**  
-No. v1.6 uses the Qwen2.5 tokenizer and Qwen2.5-0.5B-Instruct as a distillation teacher. The architecture, weights, training run, and identity are Dizel's.
+**Is `v2.0.5` a new model?**  
+No. GitHub release tags (`v2.x.x`) version the **Desktop GUI, Textual TUI, npm launcher, and FastAPI sidecar**. Model versions (`Dizel 1.5`, `Dizel 1.6 Preview`, `Dizel 1.6 Flash`) are tracked independently in `model/dizel_info.py`.
 
-**Why does Ollama show ~557M parameters for a 454.78M model?**  
-The tied input/output embedding is serialized twice in the GGUF. The unique parameter count is **454,779,904** (~454.78M). The Ollama model card documents the difference.
+**Is Dizel 1.6 a Llama or Qwen fine-tune?**  
+No. All weights were trained from scratch by Dizel. v1.6 uses the Qwen2.5 151,936-token BPE vocabulary and ChatML formatting (with `Qwen2.5-7B-Instruct` planned as an optional KD teacher). Its GGUF uses the `llama` MoE (Preview) or `qwen2moe` (Flash) architecture identifier strictly to match `llama.cpp`'s compute graph.
 
-**Why is v1.6 smaller than v1.5 but called more capable?**  
-It is not necessarily more capable yet. v1.6 trades dense parameters for sparse capacity: 435.3M stored, 293.7M active per token. Whether that wins is what the gates measure.
+**Why does Ollama show ~557M parameters for Dizel 1.5 (454.78M)?**  
+The tied input/output embedding was serialized twice in the v1.5 GGUF; the unique parameter count is **454,779,904** (~454.78M). In v1.6 Preview, tied embeddings are deduplicated in the GGUF (`836.1 MB` F16, `435.3M` unique).
+
+**How does v1.6 Preview compare to v1.5?**  
+On the exact same 161-case `core-v4` suite, `Dizel 1.6 Preview (:latest)` more than doubles `Dizel 1.5` (`33.54%` vs `14.91%` pass rate; `60–65%` Coding, `53.33%` Formatting, `40.87%` Conversation) while using **35% fewer active parameters per token** (`293.7M` vs `454.8M`).
 
 **Where are my settings and chats?**  
 Settings: `.dizel/settings.json`. Chats: `data/history/*.json`. API keys are encrypted before storage.
@@ -1025,8 +1089,8 @@ CPU inference works for all formats; it is slow but usable for short prompts. Th
 **Can I use my own API keys?**  
 Yes. The desktop app supports hosted providers and a custom OpenAI-compatible endpoint. Keys are encrypted locally. The sidecar never exposes them to the renderer.
 
-**Why only F16 for v1.5?**  
-F16 is the published artifact. Q4_K_M and Q8_0 conversions were evaluated and rejected for release. Use F16 for quality comparisons; quantized builds are not official.
+**Why only F16 for published releases?**  
+F16 is the published artifact for both v1.5 and v1.6 Preview. Q4_K_M and Q8_0 conversions were evaluated and rejected because quantization noise degrades small-model generation quality compared to F16 / `.pt`. Use F16 for quality comparisons; quantized builds are not official.
 
 **Can I train on Colab?**  
 Yes. Run from `/content`, keep the packed corpus on the runtime, sync checkpoints to Drive, and use one runtime per checkpoint folder. The current 3B-token run is ~21 s/step on a T4.
@@ -1038,7 +1102,7 @@ Resume with `--resume <checkpoint>`. The checkpoint restores the model, optimize
 v1.6 has no image encoder. The desktop app's image and presentation views are interface placeholders. A multimodal model would be a separate architecture and training contract.
 
 **What is licensed under what?**  
-The repository code is MIT. The published v1.5 model weights are Apache-2.0. Training datasets and the Qwen teacher retain their original licenses. See `LICENSE` and the model card for details.
+The repository code is MIT. Published Dizel model weights (v1.5 and v1.6 Preview) are Apache-2.0. Training datasets and the Qwen2.5 tokenizer retain their original licenses. See `LICENSE` and the model card for details.
 
 ---
 
