@@ -1,5 +1,17 @@
 from __future__ import annotations
 
+import os
+
+import pytest
+
+# Starts a real server / pty. A GitHub runner has no window server and the
+# child outlives the test, which hung the job in "Run test suite" for over an
+# hour. These run on a real machine: pytest tests/test_tui_update.py
+pytestmark = pytest.mark.skipif(
+    bool(os.environ.get("CI")),
+    reason="starts real processes; run locally",
+)
+
 import unittest
 from unittest import mock
 
