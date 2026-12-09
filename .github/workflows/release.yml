@@ -15,7 +15,11 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  # Keyed by commit as well as ref: a stuck run on an older commit used to hold
+  # the group and block every later attempt at the same tag, because
+  # cancel-in-progress is false. Two commits are never the same release, so
+  # serialising per commit is enough.
+  group: release-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
