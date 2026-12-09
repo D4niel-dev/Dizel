@@ -7,6 +7,19 @@ noticing. These tests start actual processes and fetch actual URLs.
 
 from __future__ import annotations
 
+import os
+
+import pytest
+
+# These tests start real servers and terminal sessions. They are the point of
+# the file locally, but a GitHub runner has no window server and the spawned
+# shells outlive the test: the job sat in "Run test suite" for over an hour on
+# 2026-12-09. Skip them in CI and keep them for a real machine.
+pytestmark = pytest.mark.skipif(
+    bool(os.environ.get("CI")),
+    reason="starts real processes; run locally: pytest tests/test_tools_live.py",
+)
+
 import socket
 import tempfile
 import time
