@@ -65,7 +65,7 @@
   <a class="s-brand" href="index.html" aria-label="Dizel home">
     <img class="s-mark" src="assets/app/Dizel.png" width="28" height="28" alt="">
     <span class="s-word">Dizel</span>
-    <span class="s-edition">v2.0.4</span>
+    <span class="s-edition">v2.0.5</span>
   </a>
   <nav class="s-nav-links" aria-label="Primary">
     <a href="model.html" data-nav="model" aria-current="page">Model</a>
@@ -120,7 +120,7 @@
                 <p class="s-abstract">Dizel 1.6 Flash is a decoder-only sparse mixture-of-experts model: 435.3M total parameters, 293.7M active per token, and a 2,048-token context. It is a preview. The weights and downstream benchmarks are not published.</p>
                 <div class="s-status-note"><i aria-hidden="true"></i><span><b>Evaluation checkpoint.</b> This is a pretrain snapshot, not an instruct release. Use v1.5 for the published model that runs in the app.</span></div>
                 <h3>What is verified</h3>
-                <p>At step 16,500, validation loss is <code>3.3158</code>. The last measured held-out BPB is <code>1.1236</code> at step 10,500. These are training-loop measurements, not downstream benchmark scores. The fixed 500-document holdout is not yet published.</p>
+                <p>At step 20,500, validation loss is <code>3.2601</code>. The last measured held-out BPB is <code>1.0624</code> at step 20,500. These are training-loop measurements, not downstream benchmark scores. The fixed 500-document holdout is not yet published.</p>
                 <h3>What is not</h3>
                 <p>There is no public benchmark table, no instruct weights, and no multimodal encoder. The preview exists to test the sparse architecture and the training recipe before a stable release.</p>
               </section>
@@ -163,7 +163,7 @@
                 </table>
                 <div class="s-callout"><b>Read the number in context.</b> BPB is computed on raw UTF-8 bytes, so it is comparable across the 100K SentencePiece and 151,936-row Qwen vocabularies. Raw token cross-entropy is not comparable across tokenizers.</div>
                 <h3>Progress</h3>
-                <p><code>1.081B</code> of <code>3B</code> training tokens · step <code>16,500</code> of <code>45,777</code> · last verified BPB <code>1.1236</code> at step <code>10,500</code>. Values are copied from the last validation run; this page does not poll the training process.</p>
+                <p><code>1.081B</code> of <code>3B</code> training tokens · step <code>20,500</code> of <code>45,777</code> · last verified BPB <code>1.0624</code> at step <code>20,500</code>. Values are copied from the last validation run; this page does not poll the training process.</p>
               </section>
 
               <section id="mc-evaluation">
@@ -172,8 +172,8 @@
                 <table class="s-paper-table">
                   <thead><tr><th>Metric</th><th>Value</th><th>Scope</th></tr></thead>
                   <tbody>
-                    <tr><td>Held-out BPB</td><td class="num">1.1236</td><td>Fixed 500-document holdout; last measured at step 10,500</td></tr>
-                    <tr><td>Validation loss</td><td class="num">3.3158</td><td>Same holdout, step 16,500</td></tr>
+                    <tr><td>Held-out BPB</td><td class="num">1.0624</td><td>Fixed 500-document holdout; last measured at step 20,500</td></tr>
+                    <tr><td>Validation loss</td><td class="num">3.2601</td><td>Same holdout, step 16,500</td></tr>
                     <tr><td>Downstream benchmarks</td><td class="num">—</td><td><span class="s-tag is-muted"><i></i>Not published</span></td></tr>
                   </tbody>
                 </table>
@@ -268,7 +268,7 @@
       </div>
     </div>
     <div class="s-foot-bottom">
-      <span>Dizel 1.6 Flash Preview · App v2.0.4 · Record 2026-11</span>
+      <span>Dizel 1.6 Flash Preview · App v2.0.5 · Record 2026-11</span>
       <span>MIT licensed · Built in public on one T4</span>
       <a href="model.html#mc-citation">Citation</a>
       <a class="s-foot-top" href="#main">Back to top</a>
